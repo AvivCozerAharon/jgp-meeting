@@ -1094,10 +1094,10 @@ const SettingSection: React.FC<SettingSectionProps> = ({
   description,
   children,
 }) => (
-  <div className="space-y-2 p-4 rounded-xl bg-white dark:bg-surface-800/40 border border-surface-100 dark:border-surface-700/50">
+  <div className="card space-y-2 p-5">
     <div className="flex items-center gap-2">
       {icon}
-      <label className="text-sm font-semibold text-surface-700 dark:text-surface-200">{title}</label>
+      <label className="text-sm font-semibold text-surface-900 dark:text-surface-100">{title}</label>
     </div>
     {description && (
       <p className="text-xs text-surface-500 dark:text-surface-400 leading-relaxed">{description}</p>

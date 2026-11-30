@@ -106,7 +106,20 @@ pub struct SmartChunker {
     silero: Option<SileroVad>,
     calibration: Option<CalibrationState>,
     calibration_result: Option<CalibrationResult>,
+    /// Silêncio que não entrou no buffer (ver `push_silence`), em amostras intercaladas.
+    gap_samples: usize,
+    /// Áudio mono 16 kHz acumulado até fechar uma janela de 512 amostras do Silero.
+    vad_buf_16k: Vec<f32>,
+    /// Última probabilidade de voz do Silero (reusada enquanto a janela não fecha).
+    last_voice_prob: f32,
 }
+
+/// Janela exigida pelo Silero v4: 512 amostras (32 ms) a 16 kHz.
+const SILERO_FRAME: usize = 512;
+
+/// Silêncio a partir do qual o chunk sai mesmo abaixo de `min_chunk_secs`
+/// (frase curta seguida de pausa longa não fica presa esperando mais fala).
+const LONG_SILENCE_SECS: f32 = 1.5;
 
 impl SmartChunker {
     pub fn new(config: ChunkerConfig, sample_rate: u32, channels: u16) -> Self {
@@ -122,6 +135,9 @@ impl SmartChunker {
             silero: None,
             calibration: None,
             calibration_result: None,
+            gap_samples: 0,
+            vad_buf_16k: Vec::with_capacity(SILERO_FRAME * 2),
+            last_voice_prob: 0.0,
         }
     }
 
@@ -163,7 +179,21 @@ impl SmartChunker {
                     mono
                 }
             };
-            silero.predict(&samples_16k)
+            // Cada pacote WASAPI tem ~10 ms (~160 amostras a 16 kHz). Rodar o Silero
+            // por pacote completava a janela com zeros (2/3 de silêncio artificial)
+            // e fazia ~3x mais inferências. Acumula e roda só em janelas completas.
+            self.vad_buf_16k.extend_from_slice(&samples_16k);
+            let mut sum = 0.0f32;
+            let mut frames = 0usize;
+            while self.vad_buf_16k.len() >= SILERO_FRAME {
+                let frame: Vec<f32> = self.vad_buf_16k.drain(..SILERO_FRAME).collect();
+                sum += silero.predict(&frame);
+                frames += 1;
+            }
+            if frames > 0 {
+                self.last_voice_prob = sum / frames as f32;
+            }
+            self.last_voice_prob
         } else {
             self.vad.detect(samples)
         };
@@ -198,12 +228,37 @@ impl SmartChunker {
         if voice_prob > 0.3 {
             self.has_speech = true;
             self.silence_samples = 0;
+            self.gap_samples = 0;
         } else {
             self.silence_samples += samples.len();
         }
 
         self.buffer.extend(samples);
 
+        if self.should_produce_chunk() {
+            self.produce_chunk()
+        } else {
+            None
+        }
+    }
+
+    /// Registra silêncio que não chegou como amostras: buffers marcados com
+    /// AUDCLNT_BUFFERFLAGS_SILENT ou ausência de pacotes (o loopback não entrega nada
+    /// quando nenhum som está tocando). Conta para a pausa natural sem entrar no
+    /// buffer — sem isso a última frase antes de um silêncio ficava presa até a
+    /// próxima fala ou até `max_chunk_secs`.
+    ///
+    /// `n_samples` é em amostras intercaladas (frames × canais), como em `push`.
+    pub fn push_silence(&mut self, n_samples: usize) -> Option<SpeechChunk> {
+        if self.buffer.is_empty() || !self.has_speech {
+            return None;
+        }
+        if let Some(ref cal) = self.calibration {
+            if !cal.is_done() {
+                return None;
+            }
+        }
+        self.gap_samples += n_samples;
         if self.should_produce_chunk() {
             self.produce_chunk()
         } else {
@@ -266,13 +321,18 @@ impl SmartChunker {
             return true;
         }
 
+        // Silêncio total: o que está no buffer + o que não entrou (push_silence)
+        let silence_duration = (self.silence_samples + self.gap_samples) as f32
+            / (self.sample_rate as f32 * self.channels as f32);
+
         // 2. Detectou pausa natural E tem tamanho mínimo
-        if duration >= self.config.min_chunk_secs {
-            let silence_duration =
-                self.silence_samples as f32 / (self.sample_rate as f32 * self.channels as f32);
-            if silence_duration >= self.config.silence_break_secs {
-                return true;
-            }
+        if duration >= self.config.min_chunk_secs && silence_duration >= self.config.silence_break_secs {
+            return true;
+        }
+
+        // 3. Frase curta seguida de pausa longa: não espera atingir o mínimo
+        if duration >= 0.3 && silence_duration >= LONG_SILENCE_SECS.max(self.config.silence_break_secs) {
+            return true;
         }
 
         false
@@ -313,6 +373,7 @@ impl SmartChunker {
 
     fn reset(&mut self) {
         self.silence_samples = 0;
+        self.gap_samples = 0;
         self.max_voice_prob = 0.0;
         self.has_speech = false;
         self.vad.reset(); // fallback VAD resets per-chunk
@@ -443,6 +504,32 @@ mod tests {
         }
         let chunk = chunker.push(&speech);
         assert!(chunk.is_some(), "Should chunk without Silero");
+    }
+
+    #[test]
+    fn test_push_silence_closes_pending_phrase() {
+        // Loopback: fala seguida de "nenhum pacote" (silêncio que não vira amostra).
+        // Antes a frase ficava presa até a próxima fala ou até max_chunk_secs.
+        let mut chunker = SmartChunker::new(
+            ChunkerConfig {
+                min_chunk_secs: 2.0,
+                max_chunk_secs: 15.0,
+                silence_break_secs: 0.7,
+                vad_sensitivity: 0.5,
+            },
+            16000,
+            1,
+        );
+        let speech: Vec<f32> = (0..16000 * 3)
+            .map(|i| (440.0_f32 * (i as f32 / 16000.0) * 2.0 * std::f32::consts::PI).sin() * 0.5)
+            .collect();
+        for block in speech.chunks(1600) {
+            assert!(chunker.push(block).is_none(), "não deve cortar no meio da fala");
+        }
+        assert!(chunker.push_silence(1600).is_none(), "100 ms ainda não é pausa");
+        let chunk = chunker.push_silence(16000).expect("1 s de silêncio deve fechar a frase");
+        assert!(chunk.duration_secs >= 2.9, "o chunk deve conter a fala inteira");
+        assert!(chunker.push_silence(16000).is_none(), "nada pendente depois do corte");
     }
 
     #[test]

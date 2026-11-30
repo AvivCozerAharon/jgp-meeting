@@ -7,17 +7,14 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   startCapture,
   stopCapture,
-  onAudioLevel,
   onTranscriptionProcessing,
   onTranscriptionError,
 } from "@/services/audioCaptureService";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import type { MeetingType } from "@/types";
+import type { CalendarLink, MeetingType } from "@/types";
 
 export interface AudioCaptureState {
   isCapturing: boolean;
-  audioLevel: number;
-  micLevel: number;
   micMuted: boolean;
   processingSource: "mic" | "system" | null;
   error: string | null;
@@ -28,7 +25,7 @@ export interface AudioCaptureState {
 
 export interface AudioCaptureActions {
   /** Inicia a captura com o tipo de reunião selecionado (Feature 8) */
-  start: (meetingType?: MeetingType) => Promise<void>;
+  start: (meetingType?: MeetingType, calendarLink?: CalendarLink | null) => Promise<void>;
   stop: () => Promise<string | null>;
   /** Muta/desmuta o microfone durante a gravação */
   toggleMicMute: () => Promise<void>;
@@ -42,8 +39,6 @@ export interface AudioCaptureActions {
  */
 export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
   const [isCapturing, setIsCapturing] = useState(false);
-  const [audioLevel, setAudioLevel] = useState(0);
-  const [micLevel, setMicLevel] = useState(0);
   const [micMuted, setMicMuted] = useState(false);
   const [processingSource, setProcessingSource] = useState<"mic" | "system" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -61,14 +56,9 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
     let isMounted = true;
 
     const setupListeners = async () => {
-      const unlistenLevel = await onAudioLevel((level) => {
-        if (isMounted) setAudioLevel(level);
-      });
-
+      // Os níveis de áudio NÃO ficam aqui: os medidores assinam os eventos
+      // sozinhos (hooks/useLevel.ts) para a página não re-renderizar ~10x/s.
       const { listen } = await import("@tauri-apps/api/event");
-      const unlistenMic = await listen<number>("mic-level", (e) => {
-        if (isMounted) setMicLevel(e.payload);
-      });
 
       const unlistenProcessing = await onTranscriptionProcessing((payload) => {
         if (isMounted) setProcessingSource(payload.active ? payload.source : null);
@@ -82,8 +72,6 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
       const unlistenStopped = await listen<string>("recording-stopped", (e) => {
         if (isMounted) {
           setIsCapturing(false);
-          setAudioLevel(0);
-          setMicLevel(0);
           setProcessingSource(null);
           // Payload vazio = parou sem salvar (ex: transcrição vazia)
           if (e.payload) setLastMeetingId(e.payload);
@@ -95,7 +83,7 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
         if (isMounted) setIsPaused(e.payload);
       });
 
-      unlisteners.current = [unlistenLevel, unlistenMic, unlistenProcessing, unlistenError, unlistenStopped, unlistenPaused];
+      unlisteners.current = [unlistenProcessing, unlistenError, unlistenStopped, unlistenPaused];
     };
 
     setupListeners().catch(console.error);
@@ -126,14 +114,14 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
     };
   }, [isCapturing]);
 
-  const start = useCallback(async (meetingType?: MeetingType) => {
+  const start = useCallback(async (meetingType?: MeetingType, calendarLink?: CalendarLink | null) => {
     setError(null);
     setDuration(0);
     setLastMeetingId(null);
     setMicMuted(false); // Reset mic muted ao iniciar
     setIsPaused(false);
     try {
-      await startCapture(meetingType);
+      await startCapture(meetingType, calendarLink);
       setIsCapturing(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -145,7 +133,6 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
     try {
       const meetingId = await stopCapture();
       setIsCapturing(false);
-      setAudioLevel(0);
       setProcessingSource(null);
       setLastMeetingId(meetingId);
       return meetingId;
@@ -178,7 +165,7 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
   const clearError = useCallback(() => setError(null), []);
 
   return [
-    { isCapturing, audioLevel, micLevel, micMuted, processingSource, error, duration, lastMeetingId, isPaused },
+    { isCapturing, micMuted, processingSource, error, duration, lastMeetingId, isPaused },
     { start, stop, toggleMicMute, clearError, togglePause },
   ];
 }

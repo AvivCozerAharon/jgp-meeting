@@ -1,28 +1,16 @@
 // pages/HistoryPage.tsx
-// Página de histórico de reuniões.
+// Histórico (redesign): lista à esquerda + detalhe à direita.
+// Detalhe com abas Resumo / Ações / Transcrição / Perguntas / E-mail e
+// coluna lateral com o status no JGRC, tags e arquivo (exportar / excluir).
 
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import clsx from "clsx";
 import {
-  Clock,
-  RefreshCw,
-  ArrowLeft,
-  Calendar,
-  AlertCircle,
-  X,
-  Mail,
-  LayoutList,
-  Search,
-  MessageCircle,
-  Pencil,
-  Check,
-  Upload,
-  ExternalLink,
+  Clock, RefreshCw, Calendar, AlertCircle, X, Mail, LayoutList, Search, MessageCircle,
+  Pencil, Check, Upload, ExternalLink, ListChecks, FileText, Trash2, Building2,
 } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
 import { useMeetingHistory } from "@/hooks/useMeetingHistory";
 import { useDraining } from "@/hooks/useDraining";
-import { MeetingCard } from "@/components/MeetingCard";
 import { SummaryPanel } from "@/components/SummaryPanel";
 import { LoadingOverlay } from "@/components/LoadingSpinner";
 import { ExportMenu } from "@/components/ExportMenu";
@@ -31,18 +19,36 @@ import { TranscriptQA } from "@/components/TranscriptQA";
 import { JgrcExportModal } from "@/components/JgrcExportModal";
 import { TagPicker } from "@/components/TagPicker";
 import { TranscriptionPanel } from "@/components/TranscriptionPanel";
+import { MeetingStatusTag } from "@/pages/MainPage";
 import { getSettings, getTags, formatMeetingDate, formatMeetingDuration } from "@/services/storageService";
+import { openJgrcUrl } from "@/services/calendarService";
 import type { Meeting, AppSettings, Tag } from "@/types";
+import { MEETING_TYPE_LABELS } from "@/types";
 
-export const HistoryPage: React.FC = () => {
+interface HistoryPageProps {
+  /** Reunião a abrir ao entrar (vinda da tela Gravar) */
+  focusMeetingId?: string | null;
+}
+
+/** "Hoje", "Ontem" ou a data por extenso — agrupa a lista */
+function dayLabel(iso: string): string {
+  const d = new Date(iso);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return "Hoje";
+  if (d.toDateString() === yesterday.toDateString()) return "Ontem";
+  return d.toLocaleDateString("pt-BR", { weekday: "short", day: "2-digit", month: "short", year: "numeric" });
+}
+
+function hhmm(iso: string): string {
+  return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
   const [state, actions] = useMeetingHistory();
   const { meetings, allMeetings, isLoading, selectedMeeting, isGeneratingSummary, error, searchQuery } = state;
   const draining = useDraining();
-
-  const handleOpenMeeting = (id: string) => {
-    if (draining.isDraining && draining.meetingId === id) return;
-    actions.selectMeeting(id);
-  };
 
   const [allTags, setAllTags] = useState<Tag[]>([]);
   const [activeTagFilter, setActiveTagFilter] = useState<string | null>(null);
@@ -51,158 +57,190 @@ export const HistoryPage: React.FC = () => {
     getTags().then(setAllTags).catch(console.error);
   }, []);
 
+  const isDrainingMeeting = (id: string) => draining.isDraining && draining.meetingId === id;
+
+  const handleOpenMeeting = (id: string) => {
+    if (isDrainingMeeting(id)) return;
+    actions.selectMeeting(id);
+  };
+
+  // Abre a reunião pedida pela tela Gravar; senão, a mais recente
+  const autoSelected = useRef(false);
+  useEffect(() => {
+    if (focusMeetingId) {
+      autoSelected.current = true;
+      actions.selectMeeting(focusMeetingId);
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMeetingId]);
+  useEffect(() => {
+    if (autoSelected.current || isLoading || selectedMeeting || allMeetings.length === 0) return;
+    autoSelected.current = true;
+    const first = allMeetings.find((m) => !isDrainingMeeting(m.id));
+    if (first) actions.selectMeeting(first.id);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLoading, allMeetings]);
+
   const filteredMeetings = useMemo(
-    () => meetings.filter(m => !activeTagFilter || (m.tags ?? []).includes(activeTagFilter)),
+    () => meetings.filter((m) => !activeTagFilter || (m.tags ?? []).includes(activeTagFilter)),
     [meetings, activeTagFilter]
   );
 
   const usedTags = useMemo(
-    () => allTags.filter(tag => allMeetings.some(m => (m.tags ?? []).includes(tag.id))),
+    () => allTags.filter((tag) => allMeetings.some((m) => (m.tags ?? []).includes(tag.id))),
     [allTags, allMeetings]
   );
 
-  if (selectedMeeting) {
-    return (
-      <MeetingDetailView
-        meeting={selectedMeeting}
-        allTags={allTags}
-        onBack={actions.closeMeeting}
-        onGenerateSummary={actions.generateSummary}
-        isGeneratingSummary={isGeneratingSummary}
-        error={error}
-        onClearError={actions.clearError}
-        onUpdateMeta={actions.updateMeta}
-        onExportToJgrc={actions.exportToJgrc}
-        onTagsChange={(meetingId, newIds) => {
-          actions.refresh();
-          void meetingId;
-          void newIds;
-        }}
-        onTagsUpdated={(updated) => setAllTags(updated)}
-      />
-    );
-  }
+  const groups = useMemo(() => {
+    const out: { label: string; items: Meeting[] }[] = [];
+    for (const m of filteredMeetings) {
+      const label = dayLabel(m.started_at);
+      const last = out[out.length - 1];
+      if (last && last.label === label) last.items.push(m);
+      else out.push({ label, items: [m] });
+    }
+    return out;
+  }, [filteredMeetings]);
 
   return (
-    <div className="flex flex-col h-full bg-surface-50 dark:bg-[#0c0f17]">
-      {/* Header */}
-      <div className="bg-white dark:bg-surface-900/50 border-b border-surface-100 dark:border-surface-800/50 px-6 py-4 flex-shrink-0">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-2">
-            <Clock className="w-5 h-5 text-surface-400 dark:text-surface-500" />
-            <h1 className="text-lg font-bold text-surface-900 dark:text-surface-100">
-              Histórico de Reuniões
-            </h1>
-            {allMeetings.length > 0 && (
-              <span className="px-2 py-0.5 rounded-full bg-surface-100 dark:bg-surface-800 text-xs font-medium text-surface-600 dark:text-surface-400">
-                {searchQuery || activeTagFilter ? `${filteredMeetings.length} / ${allMeetings.length}` : allMeetings.length}
-              </span>
-            )}
+    <div className="flex flex-col h-full bg-surface-100 dark:bg-surface-950">
+      <div className="page-header">
+        <div>
+          <div className="page-title">Histórico</div>
+          <div className="page-sub">
+            {allMeetings.length === 0
+              ? "Nenhuma gravação"
+              : searchQuery || activeTagFilter
+              ? `${filteredMeetings.length} de ${allMeetings.length} gravações`
+              : `${allMeetings.length} gravações`}
           </div>
-
-          <button
-            onClick={actions.refresh}
-            disabled={isLoading}
-            className={clsx(
-              "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium",
-              "text-surface-500 hover:text-surface-700 hover:bg-surface-100",
-              "dark:hover:text-surface-300 dark:hover:bg-surface-800",
-              "transition-all duration-150 focus:outline-none",
-              isLoading && "opacity-50 cursor-not-allowed"
-            )}
-          >
-            <RefreshCw className={clsx("w-3.5 h-3.5", isLoading && "animate-spin")} />
-            Atualizar
-          </button>
         </div>
-
-        {/* Barra de busca */}
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-surface-400 dark:text-surface-500 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => actions.setSearchQuery(e.target.value)}
-            placeholder="Buscar por título, conteúdo ou tipo de reunião..."
-            className="input-base pl-9 pr-8"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => actions.setSearchQuery("")}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-surface-400 hover:text-surface-600 dark:hover:text-surface-300"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-
-        {/* Tag filter bar */}
-        {usedTags.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 mt-3">
-            <button
-              onClick={() => setActiveTagFilter(null)}
-              className={clsx(
-                "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-all",
-                activeTagFilter === null
-                  ? "border-primary-500 bg-primary-50 dark:bg-primary-500/10 text-primary-700 dark:text-primary-300"
-                  : "border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800 text-surface-600 dark:text-surface-400 hover:border-surface-300"
-              )}
-            >
-              Todas
-            </button>
-            {usedTags.map((tag) => (
-              <button
-                key={tag.id}
-                onClick={() => setActiveTagFilter(tag.id === activeTagFilter ? null : tag.id)}
-                className={clsx(
-                  "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-all",
-                  activeTagFilter === tag.id
-                    ? "border-primary-500 bg-primary-50 dark:bg-primary-500/10 text-primary-700 dark:text-primary-300"
-                    : "border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800 text-surface-600 dark:text-surface-400 hover:border-surface-300"
-                )}
-              >
-                <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tag.color }} />
-                {tag.name}
-              </button>
-            ))}
-          </div>
-        )}
+        <div className="flex-1" />
+        <button className="btn btn-sm btn-ghost" onClick={actions.refresh} disabled={isLoading}>
+          <RefreshCw className={clsx("w-3.5 h-3.5", isLoading && "animate-spin")} /> Atualizar
+        </button>
       </div>
 
-      {/* Erro */}
-      {error && (
-        <div className="mx-6 mt-4 flex items-start gap-2 p-3 bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/20 rounded-xl text-sm text-red-700 dark:text-red-400 flex-shrink-0">
+      {error && !selectedMeeting && (
+        <div className="mx-6 mt-4 flex items-start gap-2 p-3 rounded-xl text-sm bg-red-500/10 text-red-700 dark:text-red-400 flex-shrink-0">
           <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
           <span className="flex-1">{error}</span>
-          <button onClick={actions.clearError} className="text-red-400 hover:text-red-600 dark:hover:text-red-300">
-            <X className="w-4 h-4" />
-          </button>
+          <button onClick={actions.clearError} className="opacity-60 hover:opacity-100"><X className="w-4 h-4" /></button>
         </div>
       )}
 
-      {/* Conteúdo */}
-      <div className="flex-1 overflow-y-auto p-6">
-        {isLoading ? (
-          <LoadingOverlay message="Carregando reuniões..." className="h-40" />
-        ) : filteredMeetings.length === 0 ? (
-          <EmptyHistory />
-        ) : (
-          <div className="flex flex-col gap-1">
-            {filteredMeetings.map((meeting) => (
-              <MeetingCard
-                key={meeting.id}
-                meeting={meeting}
-                onOpen={handleOpenMeeting}
-                onDelete={actions.remove}
-                onGenerateSummary={actions.generateSummary}
-                isGeneratingSummary={isGeneratingSummary}
-                allTags={allTags}
-                isDraining={draining.isDraining && draining.meetingId === meeting.id}
-                drainProgress={draining.progress}
+      <div className="flex-1 min-h-0 flex">
+        {/* ── Lista ─────────────────────────────────────────────────────── */}
+        <div className="w-[320px] flex-shrink-0 flex flex-col border-r border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900">
+          <div className="p-3 flex flex-col gap-2 border-b border-surface-200 dark:border-surface-800">
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-surface-400 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => actions.setSearchQuery(e.target.value)}
+                placeholder="Buscar em títulos e transcrições…"
+                className="input-base pl-9 pr-8"
               />
+              {searchQuery && (
+                <button onClick={() => actions.setSearchQuery("")}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-surface-400 hover:text-surface-600">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            {usedTags.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                <button className={clsx("chip", activeTagFilter === null && "chip-on")} onClick={() => setActiveTagFilter(null)}>Todas</button>
+                {usedTags.map((tag) => (
+                  <button key={tag.id}
+                          className={clsx("chip", activeTagFilter === tag.id && "chip-on")}
+                          onClick={() => setActiveTagFilter(tag.id === activeTagFilter ? null : tag.id)}>
+                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: tag.color }} />
+                    {tag.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-y-auto">
+            {isLoading ? (
+              <LoadingOverlay message="Carregando reuniões..." className="h-40" />
+            ) : filteredMeetings.length === 0 ? (
+              <div className="p-6 text-center text-[13px] text-surface-500">
+                {searchQuery || activeTagFilter ? "Nada encontrado." : "Suas gravações aparecem aqui."}
+              </div>
+            ) : groups.map((g) => (
+              <div key={g.label}>
+                <div className="px-4 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-surface-400">{g.label}</div>
+                {g.items.map((m) => {
+                  const active = selectedMeeting?.id === m.id;
+                  const busy = isDrainingMeeting(m.id);
+                  return (
+                    <button
+                      key={m.id}
+                      onClick={() => handleOpenMeeting(m.id)}
+                      disabled={busy}
+                      className={clsx(
+                        "w-full text-left px-4 py-2.5 border-l-[3px] transition-colors",
+                        active
+                          ? "border-l-primary-500 bg-primary-500/10"
+                          : "border-l-transparent hover:bg-surface-100 dark:hover:bg-surface-850",
+                        busy && "opacity-60 cursor-wait"
+                      )}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="flex-1 min-w-0 truncate text-[13.5px] font-semibold text-surface-900 dark:text-surface-100">{m.title}</span>
+                        <span className="font-mono text-[11px] text-surface-400">{hhmm(m.started_at)}</span>
+                      </div>
+                      <div className="flex items-center gap-2 mt-1">
+                        <span className="text-xs text-surface-500 truncate flex-1 min-w-0">
+                          {busy
+                            ? `Transcrevendo… ${Math.round(draining.progress)}%`
+                            : [m.client_name, m.duration_secs > 0 ? formatMeetingDuration(m.duration_secs) : null].filter(Boolean).join(" · ")}
+                        </span>
+                        {(m.tags ?? []).slice(0, 3).map((id) => {
+                          const tag = allTags.find((t) => t.id === id);
+                          return tag ? <span key={id} className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: tag.color }} title={tag.name} /> : null;
+                        })}
+                        {(m.jgrc_event_id || m.jgrc_draft_url) && <MeetingStatusTag meeting={m} />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             ))}
           </div>
-        )}
+        </div>
+
+        {/* ── Detalhe ───────────────────────────────────────────────────── */}
+        <div className="flex-1 min-w-0">
+          {selectedMeeting ? (
+            <MeetingDetailView
+              key={selectedMeeting.id}
+              meeting={selectedMeeting}
+              allTags={allTags}
+              onGenerateSummary={actions.generateSummary}
+              isGeneratingSummary={isGeneratingSummary}
+              error={error}
+              onClearError={actions.clearError}
+              onUpdateMeta={actions.updateMeta}
+              onDelete={async (id) => { await actions.remove(id); autoSelected.current = false; }}
+              onTagsChange={() => actions.refresh()}
+              onTagsUpdated={(updated) => setAllTags(updated)}
+            />
+          ) : !isLoading && (
+            <div className="h-full flex flex-col items-center justify-center gap-3 text-center">
+              <div className="w-14 h-14 rounded-2xl bg-surface-200 dark:bg-surface-850 flex items-center justify-center">
+                <Clock className="w-7 h-7 text-surface-400" />
+              </div>
+              <p className="text-sm text-surface-500 max-w-xs">
+                {allMeetings.length === 0 ? "Nenhuma reunião gravada ainda." : "Selecione uma reunião na lista."}
+              </p>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -210,61 +248,41 @@ export const HistoryPage: React.FC = () => {
 
 // ─── Vista de Detalhe ──────────────────────────────────────────────────────────
 
-type DetailTab = 'summary' | 'email' | 'qa';
+type DetailTab = "summary" | "actions" | "transcript" | "qa" | "email";
 
 interface MeetingDetailViewProps {
   meeting: Meeting;
   allTags: Tag[];
-  onBack: () => void;
   onGenerateSummary: (id: string, focus?: string) => Promise<void>;
   isGeneratingSummary: boolean;
   error: string | null;
   onClearError: () => void;
   onUpdateMeta: (id: string, title?: string, transcript?: string) => Promise<void>;
-  onExportToJgrc: (meetingId: string) => Promise<string>;
+  onDelete: (id: string) => Promise<void>;
   onTagsChange: (meetingId: string, newTagIds: string[]) => void;
   onTagsUpdated: (tags: Tag[]) => void;
 }
 
 const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
-  meeting,
-  allTags,
-  onBack,
-  onGenerateSummary,
-  isGeneratingSummary,
-  error,
-  onClearError,
-  onUpdateMeta,
-  onExportToJgrc: _onExportToJgrc,
-  onTagsChange,
-  onTagsUpdated,
+  meeting, allTags, onGenerateSummary, isGeneratingSummary, error, onClearError,
+  onUpdateMeta, onDelete, onTagsChange, onTagsUpdated,
 }) => {
-  const [tab, setTab] = useState<DetailTab>('summary');
+  const [tab, setTab] = useState<DetailTab>(meeting.summary ? "summary" : "transcript");
   const [settings, setSettings] = useState<Partial<AppSettings>>({});
+  const [email, setEmail] = useState<string | null>(meeting.summary?.followup_email ?? null);
 
-  const [email, setEmail] = useState<string | null>(
-    meeting.summary?.followup_email ?? null
-  );
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleValue, setTitleValue] = useState(meeting.title);
   const [isSavingTitle, setIsSavingTitle] = useState(false);
   const titleInputRef = useRef<HTMLInputElement>(null);
 
   const [jgrcModalOpen, setJgrcModalOpen] = useState(false);
-  const [jgrcStatus, setJgrcStatus] = useState<'idle' | 'success' | 'error'>('idle');
-  const [jgrcMessage, setJgrcMessage] = useState<string>('');
+  const [jgrcEventId, setJgrcEventId] = useState<string | null>(meeting.jgrc_event_id ?? null);
   const [jgrcEventUrl, setJgrcEventUrl] = useState<string | null>(meeting.jgrc_event_url ?? null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
-    setTitleValue(meeting.title);
-    setJgrcEventUrl(meeting.jgrc_event_url ?? null);
-    setJgrcStatus('idle');
-  }, [meeting.id]);
-
-  useEffect(() => {
-    getSettings()
-      .then((s) => setSettings(s))
-      .catch(console.error);
+    getSettings().then(setSettings).catch(console.error);
   }, []);
 
   useEffect(() => {
@@ -274,15 +292,12 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
     }
   }, [editingTitle]);
 
-  const summaryStatus = isGeneratingSummary
-    ? "loading"
-    : meeting.summary
-    ? "done"
-    : "idle";
-
+  const summaryStatus = isGeneratingSummary ? "loading" : meeting.summary ? "done" : "idle";
   const apiKey = settings.openai_api_key ?? "";
   const model = settings.summary_model;
   const jgrcConfigured = !!settings.jgrc_session_cookie;
+  const actions = meeting.actions ?? [];
+  const hasTranscript = !!(meeting.transcript || meeting.segments?.length);
 
   const handleTitleSave = async () => {
     const trimmed = titleValue.trim();
@@ -308,234 +323,217 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
     }
   };
 
-  const handleExportJgrc = () => {
-    setJgrcModalOpen(true);
-  };
-
   const handleJgrcExported = (eventId: string, eventUrl: string) => {
     setJgrcModalOpen(false);
-    setJgrcStatus('success');
-    setJgrcMessage(`Evento #${eventId} criado no JGRC`);
+    setJgrcEventId(eventId);
     setJgrcEventUrl(eventUrl);
   };
 
-  const handleOpenJgrc = () => {
-    const url = jgrcEventUrl;
-    if (url) invoke("open_url", { url }).catch(console.error);
-  };
-
-  const alreadyExported = !!(meeting.jgrc_event_id);
+  const tabs: { id: DetailTab; label: string; icon: React.ReactNode; count?: number }[] = [
+    { id: "summary", label: "Resumo", icon: <LayoutList className="w-3.5 h-3.5" /> },
+    { id: "actions", label: "Ações", icon: <ListChecks className="w-3.5 h-3.5" />, count: actions.length || undefined },
+    { id: "transcript", label: "Transcrição", icon: <FileText className="w-3.5 h-3.5" /> },
+    { id: "qa", label: "Perguntas", icon: <MessageCircle className="w-3.5 h-3.5" /> },
+    { id: "email", label: "E-mail", icon: <Mail className="w-3.5 h-3.5" /> },
+  ];
 
   return (
-    <div className="flex flex-col h-full bg-surface-50 dark:bg-[#0c0f17]">
-      {/* Header */}
-      <div className="bg-white dark:bg-surface-900/50 border-b border-surface-100 dark:border-surface-800/50 px-6 py-4 flex-shrink-0">
-        <div className="flex items-center gap-3">
-          <button
-            onClick={onBack}
-            className={clsx(
-              "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium",
-              "text-surface-500 hover:text-surface-700 hover:bg-surface-100",
-              "dark:hover:text-surface-300 dark:hover:bg-surface-800",
-              "transition-all duration-150"
-            )}
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Voltar
-          </button>
-
-          <div className="w-px h-5 bg-surface-200 dark:bg-surface-700" />
-
-          {/* Título editável */}
-          <div className="flex-1 min-w-0">
-            {editingTitle ? (
-              <div className="flex items-center gap-1.5">
-                <input
-                  ref={titleInputRef}
-                  value={titleValue}
-                  onChange={(e) => setTitleValue(e.target.value)}
-                  onBlur={handleTitleSave}
-                  onKeyDown={handleTitleKeyDown}
-                  disabled={isSavingTitle}
-                  className={clsx(
-                    "flex-1 min-w-0 text-base font-bold bg-surface-50 dark:bg-surface-800",
-                    "text-surface-900 dark:text-surface-100",
-                    "border border-primary-400 rounded-lg px-2 py-0.5",
-                    "focus:outline-none focus:ring-2 focus:ring-primary-500"
-                  )}
-                />
-                <button
-                  onClick={handleTitleSave}
-                  disabled={isSavingTitle}
-                  className="p-1 rounded text-primary-600 dark:text-primary-400 hover:bg-primary-50 dark:hover:bg-primary-500/10 transition-colors"
-                  title="Salvar título"
-                >
-                  <Check className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => { setTitleValue(meeting.title); setEditingTitle(false); }}
-                  disabled={isSavingTitle}
-                  className="p-1 rounded text-surface-400 hover:bg-surface-100 dark:hover:bg-surface-800 transition-colors"
-                  title="Cancelar"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            ) : (
-              <div className="flex items-center gap-1.5 group">
-                <h1 className="text-base font-bold text-surface-900 dark:text-surface-100 truncate">
-                  {meeting.title}
-                </h1>
-                <button
-                  onClick={() => setEditingTitle(true)}
-                  className="opacity-0 group-hover:opacity-100 p-1 rounded text-surface-400 hover:text-surface-600 dark:hover:text-surface-300 hover:bg-surface-100 dark:hover:bg-surface-800 transition-all"
-                  title="Renomear reunião"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-            <div className="flex items-center gap-3 mt-0.5">
-              <span className="flex items-center gap-1 text-xs text-surface-400 dark:text-surface-500">
-                <Calendar className="w-3 h-3" />
-                {formatMeetingDate(meeting.started_at)}
-              </span>
-              {meeting.duration_secs > 0 && (
-                <span className="flex items-center gap-1 text-xs text-surface-400 dark:text-surface-500">
-                  <Clock className="w-3 h-3" />
-                  {formatMeetingDuration(meeting.duration_secs)}
-                </span>
-              )}
-              {alreadyExported && (
-                <span className="flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 font-medium">
-                  <Check className="w-3 h-3" />
-                  JGRC #{meeting.jgrc_event_id}
-                </span>
-              )}
-            </div>
+    <div className="flex flex-col h-full">
+      {/* Cabeçalho da reunião */}
+      <div className="px-6 pt-5 pb-0 flex-shrink-0">
+        {editingTitle ? (
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={titleInputRef}
+              value={titleValue}
+              onChange={(e) => setTitleValue(e.target.value)}
+              onBlur={handleTitleSave}
+              onKeyDown={handleTitleKeyDown}
+              disabled={isSavingTitle}
+              className="flex-1 min-w-0 text-xl font-semibold bg-white dark:bg-surface-900 text-surface-950 dark:text-surface-100 border border-primary-400 rounded-lg px-2 py-0.5 focus:outline-none focus:ring-2 focus:ring-primary-500"
+            />
+            <button onClick={handleTitleSave} disabled={isSavingTitle} className="btn btn-sm btn-ghost" title="Salvar título">
+              <Check className="w-4 h-4" />
+            </button>
           </div>
-
-          {/* Ações */}
-          <div className="flex items-center gap-2 flex-shrink-0">
-            {jgrcConfigured && (
-              <div className="flex flex-col items-end gap-0.5">
-                <button
-                  onClick={handleExportJgrc}
-                  className={clsx(
-                    "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium",
-                    "transition-all duration-150 focus:outline-none",
-                    alreadyExported
-                      ? "text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/10 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 border border-emerald-200 dark:border-emerald-500/20"
-                      : "text-white bg-primary-600 hover:bg-primary-700"
-                  )}
-                  title={alreadyExported ? "Reenviar para JGRC" : "Exportar para JGRC"}
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  {alreadyExported ? "Reenviar JGRC" : "Exportar JGRC"}
-                </button>
-                {jgrcStatus === 'success' && (
-                  <span className="text-xs text-emerald-600 dark:text-emerald-400">{jgrcMessage}</span>
-                )}
-                {jgrcStatus === 'error' && (
-                  <span className="text-xs text-red-500 dark:text-red-400 max-w-48 text-right leading-tight">{jgrcMessage}</span>
-                )}
-                {jgrcEventUrl && (
-                  <button
-                    onClick={handleOpenJgrc}
-                    className="flex items-center gap-1 text-xs text-primary-500 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300 transition-colors"
-                    title={jgrcEventUrl}
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    Abrir no JGRC
-                  </button>
-                )}
-              </div>
-            )}
-            <ExportMenu meetingId={meeting.id} />
+        ) : (
+          <div className="flex items-center gap-1.5 group">
+            <h1 className="text-xl font-semibold tracking-tight text-surface-950 dark:text-surface-100 truncate">{meeting.title}</h1>
+            <button onClick={() => setEditingTitle(true)}
+                    className="opacity-0 group-hover:opacity-100 p-1 rounded text-surface-400 hover:text-surface-600 dark:hover:text-surface-300 transition-opacity"
+                    title="Renomear reunião">
+              <Pencil className="w-3.5 h-3.5" />
+            </button>
           </div>
+        )}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1 text-xs text-surface-500">
+          <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{formatMeetingDate(meeting.started_at)}</span>
+          {meeting.duration_secs > 0 && (
+            <span className="flex items-center gap-1"><Clock className="w-3 h-3" />{formatMeetingDuration(meeting.duration_secs)}</span>
+          )}
+          {meeting.meeting_type && <span>{MEETING_TYPE_LABELS[meeting.meeting_type]}</span>}
+          {meeting.client_name && <span className="flex items-center gap-1"><Building2 className="w-3 h-3" />{meeting.client_name}</span>}
+        </div>
+
+        <div className="flex gap-1 mt-4 border-b border-surface-200 dark:border-surface-800">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={clsx(
+                "flex items-center gap-1.5 px-3 py-2 -mb-px text-[13px] font-medium border-b-2 transition-colors",
+                tab === t.id
+                  ? "border-primary-500 text-surface-950 dark:text-surface-100"
+                  : "border-transparent text-surface-500 hover:text-surface-800 dark:hover:text-surface-200"
+              )}
+            >
+              {t.icon}{t.label}
+              {t.count !== undefined && <span className="tag !py-0 !px-1.5 !text-[10px]">{t.count}</span>}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Erro */}
       {error && (
-        <div className="mx-6 mt-4 flex items-start gap-2 p-3 bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/20 rounded-xl text-sm text-red-700 dark:text-red-400 flex-shrink-0">
+        <div className="mx-6 mt-4 flex items-start gap-2 p-3 rounded-xl text-sm bg-red-500/10 text-red-700 dark:text-red-400 flex-shrink-0">
           <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
           <span className="flex-1">{error}</span>
-          <button onClick={onClearError} className="text-red-400 hover:text-red-600 dark:hover:text-red-300">
-            <X className="w-4 h-4" />
-          </button>
+          <button onClick={onClearError} className="opacity-60 hover:opacity-100"><X className="w-4 h-4" /></button>
         </div>
       )}
 
-      {/* Conteúdo: transcrição + painel direito com abas */}
-      <div className="flex-1 flex gap-4 p-6 min-h-0">
-        {/* Transcrição */}
-        <TranscriptionPanel
-          segments={meeting.segments ?? []}
-          legacyTranscript={(!meeting.segments?.length) ? meeting.transcript : undefined}
-          meetingId={meeting.id}
-          isCapturing={false}
-          processingSource={null}
-          className="flex-1"
-        />
-
-        {/* Painel direito: abas */}
-        <div className="w-80 flex-shrink-0 flex flex-col gap-3">
-          {/* Tags */}
-          <div className="bg-white dark:bg-surface-800/60 border border-surface-100 dark:border-surface-700/50 rounded-xl shadow-card dark:shadow-none px-4 py-2.5 flex-shrink-0 flex items-center gap-2 flex-wrap">
-            <TagPicker
-              meetingId={meeting.id}
-              currentTagIds={meeting.tags ?? []}
-              allTags={allTags}
-              onTagsChange={(newIds) => onTagsChange(meeting.id, newIds)}
-              onTagsUpdated={onTagsUpdated}
-            />
-          </div>
-
-          {/* Seletor de abas */}
-          <div className="flex bg-white dark:bg-surface-800/60 border border-surface-100 dark:border-surface-700/50 rounded-xl shadow-card dark:shadow-none overflow-hidden flex-shrink-0">
-            <TabButton active={tab === 'summary'} onClick={() => setTab('summary')} icon={<LayoutList className="w-3.5 h-3.5" />} label="Resumo" />
-            <TabButton active={tab === 'email'} onClick={() => setTab('email')} icon={<Mail className="w-3.5 h-3.5" />} label="E-mail" />
-            <TabButton active={tab === 'qa'} onClick={() => setTab('qa')} icon={<MessageCircle className="w-3.5 h-3.5" />} label="Perguntas" />
-          </div>
-
-          {tab === 'summary' && (
+      <div className="flex-1 min-h-0 flex gap-5 p-6">
+        {/* Conteúdo da aba */}
+        <div className="flex-1 min-w-0 flex flex-col min-h-0">
+          {tab === "summary" && (
             <SummaryPanel
               summary={meeting.summary}
               status={summaryStatus}
               error={error}
               onGenerate={(focus) => onGenerateSummary(meeting.id, focus)}
-              canGenerate={!!(meeting.transcript || meeting.segments?.length)}
+              canGenerate={hasTranscript}
               className="flex-1 min-h-0"
             />
           )}
 
-          {tab === 'email' && (
-            <div className="flex-1 min-h-0 bg-white dark:bg-surface-800/60 border border-surface-100 dark:border-surface-700/50 rounded-2xl shadow-card dark:shadow-none p-4 overflow-y-auto">
-              <FollowupEmail
-                meetingId={meeting.id}
-                apiKey={apiKey}
-                model={model}
-                existingEmail={email}
-                onGenerated={setEmail}
-              />
+          {tab === "actions" && (
+            <div className="card p-5 overflow-y-auto">
+              {actions.length === 0 ? (
+                <p className="text-[13px] text-surface-500 leading-relaxed">
+                  Nenhuma ação separada ainda. As ações são extraídas automaticamente nas gravações
+                  vinculadas à agenda, junto com o rascunho enviado ao JGRC.
+                </p>
+              ) : actions.map((a, i) => (
+                <div key={i} className="flex gap-3 items-start py-3 border-t first:border-t-0 border-surface-200 dark:border-surface-800">
+                  <span className="w-4 h-4 mt-0.5 rounded border border-surface-300 dark:border-surface-600 flex-shrink-0" />
+                  <div className="text-sm text-surface-800 dark:text-surface-200 select-text">
+                    {a.title}
+                    {(a.owner || a.due) && (
+                      <div className="text-xs text-surface-500 mt-0.5">
+                        {[a.owner, a.due && `até ${new Date(a.due + "T12:00:00").toLocaleDateString("pt-BR")}`].filter(Boolean).join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
 
-          {tab === 'qa' && (
-            <div className="flex-1 min-h-0 bg-white dark:bg-surface-800/60 border border-surface-100 dark:border-surface-700/50 rounded-2xl shadow-card dark:shadow-none p-4 flex flex-col overflow-hidden">
-              <TranscriptQA
-                meetingId={meeting.id}
-                apiKey={apiKey}
-                model={model}
-                hasTranscript={!!meeting.transcript}
-              />
+          {tab === "transcript" && (
+            <TranscriptionPanel
+              segments={meeting.segments ?? []}
+              legacyTranscript={!meeting.segments?.length ? meeting.transcript : undefined}
+              meetingId={meeting.id}
+              isCapturing={false}
+              processingSource={null}
+              className="flex-1 min-h-0"
+            />
+          )}
+
+          {tab === "qa" && (
+            <div className="card flex-1 min-h-0 p-4 flex flex-col overflow-hidden">
+              <TranscriptQA meetingId={meeting.id} apiKey={apiKey} model={model} hasTranscript={!!meeting.transcript} />
+            </div>
+          )}
+
+          {tab === "email" && (
+            <div className="card flex-1 min-h-0 p-4 overflow-y-auto">
+              <FollowupEmail meetingId={meeting.id} apiKey={apiKey} model={model} existingEmail={email} onGenerated={setEmail} />
             </div>
           )}
         </div>
+
+        {/* Coluna lateral */}
+        <div className="w-[260px] flex-shrink-0 flex flex-col gap-4 overflow-y-auto">
+          <div className="card p-4 flex flex-col gap-3">
+            <div className="font-semibold text-sm text-surface-900 dark:text-surface-100">JGRC</div>
+            {jgrcEventId ? (
+              <>
+                <span className="tag tag-green self-start"><Check className="w-3 h-3" /> Registrada · #{jgrcEventId}</span>
+                {jgrcEventUrl && (
+                  <button className="btn btn-sm" onClick={() => openJgrcUrl(jgrcEventUrl).catch(console.error)}>
+                    <ExternalLink className="w-3.5 h-3.5" /> Abrir evento
+                  </button>
+                )}
+              </>
+            ) : meeting.jgrc_draft_url ? (
+              <>
+                <span className="tag tag-warn self-start">Rascunho aguardando revisão</span>
+                <p className="text-xs text-surface-500 leading-relaxed">Confira o resumo e registre a reunião em Reuniões do Outlook.</p>
+                <button className="btn btn-sm btn-accent" onClick={() => openJgrcUrl(meeting.jgrc_draft_url!).catch(console.error)}>
+                  <ExternalLink className="w-3.5 h-3.5" /> Revisar no JGRC
+                </button>
+              </>
+            ) : jgrcConfigured ? (
+              <>
+                <p className="text-xs text-surface-500 leading-relaxed">Reunião ainda não registrada no CRM.</p>
+                <button className="btn btn-sm btn-accent" onClick={() => setJgrcModalOpen(true)}>
+                  <Upload className="w-3.5 h-3.5" /> Exportar para o JGRC
+                </button>
+              </>
+            ) : (
+              <p className="text-xs text-surface-500 leading-relaxed">Entre no JGRC em Configurações para exportar reuniões.</p>
+            )}
+            {jgrcEventId && jgrcConfigured && (
+              <button className="text-xs text-surface-500 hover:text-surface-800 dark:hover:text-surface-200 self-start" onClick={() => setJgrcModalOpen(true)}>
+                Reenviar para o JGRC
+              </button>
+            )}
+          </div>
+
+          <div className="card p-4 flex flex-col gap-2">
+            <div className="font-semibold text-sm text-surface-900 dark:text-surface-100">Tags</div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <TagPicker
+                meetingId={meeting.id}
+                currentTagIds={meeting.tags ?? []}
+                allTags={allTags}
+                onTagsChange={(newIds) => onTagsChange(meeting.id, newIds)}
+                onTagsUpdated={onTagsUpdated}
+              />
+            </div>
+          </div>
+
+          <div className="card p-4 flex flex-col gap-2.5">
+            <div className="font-semibold text-sm text-surface-900 dark:text-surface-100">Arquivo</div>
+            <ExportMenu meetingId={meeting.id} />
+            {confirmDelete ? (
+              <div className="flex flex-col gap-2 p-2.5 rounded-lg bg-red-500/10">
+                <span className="text-xs text-red-700 dark:text-red-400">Excluir a gravação e a transcrição? Não dá para desfazer.</span>
+                <div className="flex gap-2">
+                  <button className="btn btn-sm btn-danger" onClick={() => onDelete(meeting.id)}>Excluir</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => setConfirmDelete(false)}>Cancelar</button>
+                </div>
+              </div>
+            ) : (
+              <button className="btn btn-sm btn-ghost !justify-start !text-red-500" onClick={() => setConfirmDelete(true)}>
+                <Trash2 className="w-3.5 h-3.5" /> Excluir gravação
+              </button>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Modal de exportação JGRC */}
       {jgrcModalOpen && (
         <JgrcExportModal
           meeting={meeting}
@@ -547,48 +545,3 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
     </div>
   );
 };
-
-// ─── Tab Button ────────────────────────────────────────────────────────────────
-
-interface TabButtonProps {
-  active: boolean;
-  onClick: () => void;
-  icon: React.ReactNode;
-  label: string;
-}
-
-const TabButton: React.FC<TabButtonProps> = ({ active, onClick, icon, label }) => (
-  <button
-    onClick={onClick}
-    className={clsx(
-      "flex-1 flex items-center justify-center gap-1.5 py-2.5 text-xs font-semibold",
-      "transition-all duration-150 border-b-2",
-      active
-        ? "text-primary-600 dark:text-primary-400 border-primary-500 bg-primary-50 dark:bg-primary-500/10"
-        : "text-surface-500 border-transparent hover:text-surface-700 dark:hover:text-surface-300 hover:bg-surface-50 dark:hover:bg-surface-700/30"
-    )}
-  >
-    {icon}
-    {label}
-  </button>
-);
-
-// ─── Estado Vazio ──────────────────────────────────────────────────────────────
-
-const EmptyHistory: React.FC = () => (
-  <div className="flex flex-col items-center justify-center h-64 gap-4 text-center">
-    <div className="w-16 h-16 rounded-2xl bg-surface-100 dark:bg-surface-800 flex items-center justify-center">
-      <Clock className="w-8 h-8 text-surface-300 dark:text-surface-600" />
-    </div>
-    <div>
-      <p className="text-base font-semibold text-surface-600 dark:text-surface-300">
-        Nenhuma reunião gravada
-      </p>
-      <p className="text-sm text-surface-400 dark:text-surface-500 mt-1 max-w-xs">
-        Suas reuniões aparecem aqui após você usar o{" "}
-        <span className="font-medium text-surface-500 dark:text-surface-400">Start Listening</span> na
-        página principal.
-      </p>
-    </div>
-  </div>
-);

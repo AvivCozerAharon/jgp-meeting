@@ -1,12 +1,13 @@
 // components/Navigation.tsx
-// Sidebar de navegação lateral do aplicativo.
-// Permite alternar entre as páginas: Principal, Histórico e Configurações.
-// Mostra indicadores de gravação ativa e draining (transcrição pós-stop).
+// Sidebar do app (redesign): marca, páginas, gravação/finalização em andamento
+// e status da conexão com o JGRC no rodapé.
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import clsx from "clsx";
-import { Mic, Clock, Settings, Zap, Loader2 } from "lucide-react";
+import { Mic, History, Settings, Loader2, Check, AlertCircle } from "lucide-react";
 import type { AppPage } from "@/types";
+import { getSettings } from "@/services/storageService";
+import jgpLogo from "../assets/marca-jgp-white.png";
 
 interface NavItem {
   id: AppPage;
@@ -15,9 +16,9 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "main", label: "Reunião", icon: Mic },
-  { id: "history", label: "Histórico", icon: Clock },
-  { id: "settings", label: "Config", icon: Settings },
+  { id: "main", label: "Gravar", icon: Mic },
+  { id: "history", label: "Histórico", icon: History },
+  { id: "settings", label: "Configurações", icon: Settings },
 ];
 
 interface NavigationProps {
@@ -43,73 +44,90 @@ export const Navigation: React.FC<NavigationProps> = ({
   drainingPending = 0,
   drainingTotal = 0,
 }) => {
+  const [jgrcConnected, setJgrcConnected] = useState<boolean | null>(null);
+
+  // Status do JGRC no rodapé (relê ao trocar de página: o login acontece nas Configurações)
+  useEffect(() => {
+    getSettings()
+      .then((s) => setJgrcConnected(!!s.jgrc_session_cookie && s.jgrc_session_cookie !== "authenticated"))
+      .catch(() => setJgrcConnected(false));
+  }, [currentPage]);
+
   return (
-    <aside className="w-16 flex-shrink-0 bg-surface-900 dark:bg-[#080a12] flex flex-col items-center py-4 gap-1 border-r border-surface-800/50 dark:border-surface-800/30">
-      {/* Logo */}
-      <div className="mb-4 flex items-center justify-center w-10 h-10 rounded-xl bg-primary-500 shadow-lg shadow-primary-500/20">
-        <Zap className="w-5 h-5 text-white fill-white" />
+    <aside className="w-[220px] flex-shrink-0 flex flex-col gap-0.5 px-2.5 py-3.5 bg-white dark:bg-surface-900 border-r border-surface-200 dark:border-surface-800">
+      {/* Marca */}
+      <div className="flex items-center gap-2.5 px-2 pb-4 pt-1">
+        <div className="w-[30px] h-[30px] rounded-lg bg-black border border-surface-700 flex items-center justify-center">
+          <img src={jgpLogo} alt="JGP" className="h-3 pointer-events-none" />
+        </div>
+        <div className="leading-tight">
+          <div className="text-sm font-bold tracking-tight text-surface-950 dark:text-surface-100">JGP Meeting</div>
+          <div className="text-[11px] text-surface-500">Reuniões transcritas</div>
+        </div>
       </div>
 
-      {/* Items de navegação */}
-      <nav className="flex-1 flex flex-col items-center gap-1 w-full px-2">
-        {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-          const isActive = currentPage === id;
-          const showRecordingDot = id === "main" && isRecording;
+      {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+        const active = currentPage === id;
+        return (
+          <button
+            key={id}
+            onClick={() => onNavigate(id)}
+            className={clsx(
+              "flex items-center gap-2.5 h-9 px-2.5 rounded-lg text-[13.5px] font-medium transition-colors focus:outline-none",
+              active
+                ? "bg-primary-500/10 text-primary-600 dark:text-primary-400"
+                : "text-surface-600 dark:text-surface-400 hover:bg-surface-100 dark:hover:bg-surface-800 hover:text-surface-950 dark:hover:text-surface-100"
+            )}
+          >
+            <Icon className="w-4 h-4" />
+            {label}
+            {id === "main" && isRecording && <span className="ml-auto w-2 h-2 rounded-full bg-red-500 animate-pulse" />}
+          </button>
+        );
+      })}
 
-          return (
-            <button
-              key={id}
-              onClick={() => onNavigate(id)}
-              title={label}
-              className={clsx(
-                "relative w-full flex flex-col items-center justify-center py-2 px-1 rounded-xl",
-                "text-xs font-medium transition-all duration-150 gap-1",
-                "focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 focus:ring-offset-surface-900",
-                isActive
-                  ? "bg-primary-500/15 text-primary-400"
-                  : "text-surface-500 hover:text-surface-300 hover:bg-surface-800/70"
-              )}
-            >
-              <div className="relative">
-                <Icon className="w-5 h-5" />
-                {showRecordingDot && (
-                  <span className="absolute -top-0.5 -right-0.5 flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-primary-500" />
-                  </span>
-                )}
-              </div>
-              <span className="text-[10px] leading-none">{label}</span>
-              {isActive && (
-                <div className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-6 bg-primary-500 rounded-r-full" />
-              )}
-            </button>
-          );
-        })}
-      </nav>
+      <div className="flex-1" />
 
-      {/* Indicador de draining (transcrição pós-stop) */}
-      {isDraining && (
-        <div
-          className="flex flex-col items-center gap-1.5 mx-2 mb-2 p-2 rounded-xl bg-blue-500/10 border border-blue-500/20"
-          title={`Transcrevendo ${drainingTotal - drainingPending}/${drainingTotal} chunks...`}
+      {/* Gravação em andamento (visível de qualquer página) */}
+      {isRecording && currentPage !== "main" && (
+        <button
+          onClick={() => onNavigate("main")}
+          className="flex items-center gap-2 mb-2 p-2.5 rounded-xl bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-semibold text-left"
         >
-          <Loader2 className="w-4 h-4 text-blue-400 animate-spin" />
-          <span className="text-[9px] text-blue-400 font-medium leading-tight text-center">
-            {drainingTotal - drainingPending}/{drainingTotal}
-          </span>
-          {/* Barra de progresso */}
-          <div className="w-full h-1 bg-blue-900/40 rounded-full overflow-hidden">
-            <div
-              className="h-full bg-blue-400 rounded-full transition-all duration-500 ease-out"
-              style={{ width: `${Math.round(drainingProgress * 100)}%` }}
-            />
+          <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+          Gravando — voltar
+        </button>
+      )}
+
+      {/* Finalizando a transcrição depois do stop */}
+      {isDraining && (
+        <div className="mb-2 p-2.5 rounded-xl bg-surface-100 dark:bg-surface-800 text-xs text-surface-600 dark:text-surface-400"
+             title={`${drainingTotal - drainingPending}/${drainingTotal} trechos`}>
+          <div className="flex items-center gap-1.5">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            Finalizando transcrição… {drainingTotal - drainingPending}/{drainingTotal}
+          </div>
+          <div className="h-1 mt-2 rounded-full bg-surface-200 dark:bg-surface-700 overflow-hidden">
+            <div className="h-full bg-primary-500 transition-all duration-500" style={{ width: `${Math.round(drainingProgress * 100)}%` }} />
           </div>
         </div>
       )}
 
-      {/* Versão */}
-      <div className="text-[9px] text-surface-700 font-mono">v0.2</div>
+      {/* Rodapé: conexão com o JGRC */}
+      <button
+        onClick={() => onNavigate("settings")}
+        className="flex items-center gap-2.5 px-2 pt-3 mt-1 border-t border-surface-200 dark:border-surface-800 text-left"
+      >
+        <div className="w-[30px] h-[30px] rounded-full flex items-center justify-center bg-surface-100 dark:bg-surface-800">
+          {jgrcConnected ? <Check className="w-4 h-4 text-primary-500" /> : <AlertCircle className="w-4 h-4 text-amber-500" />}
+        </div>
+        <div className="leading-tight text-xs">
+          <div className="font-semibold text-surface-800 dark:text-surface-200">JGRC</div>
+          <div className={jgrcConnected ? "text-primary-600 dark:text-primary-400" : "text-amber-600 dark:text-amber-400"}>
+            {jgrcConnected === null ? "…" : jgrcConnected ? "Conectado" : "Desconectado"}
+          </div>
+        </div>
+      </button>
     </aside>
   );
 };

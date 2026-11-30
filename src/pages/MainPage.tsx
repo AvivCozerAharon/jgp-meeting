@@ -1,20 +1,56 @@
 // pages/MainPage.tsx
-// Página principal do JGP Meeting: controle de gravação e transcrição em tempo real.
+// Página "Gravar" (redesign): três estados —
+//   pronto para gravar (agenda de hoje + últimas gravações),
+//   gravando (transcrição ao vivo + reunião vinculada),
+//   finalizando (PostRecordingPanel: transcrição → resumo → rascunho no JGRC).
 
 import React, { useState, useCallback, useEffect } from "react";
 import clsx from "clsx";
-import { Mic, MicOff, AlertCircle, X, Volume2, VolumeX, Pause, Play } from "lucide-react";
+import {
+  Mic, MicOff, AlertCircle, X, Volume2, Pause, Play, Square, CalendarDays, History, Link2, Sparkles, Check,
+} from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAudioCapture } from "@/hooks/useAudioCapture";
 import { useTranscription } from "@/hooks/useTranscription";
 import { useDetection } from "@/hooks/useDetection";
-import { AudioIndicator } from "@/components/AudioIndicator";
+import { useDraining } from "@/hooks/useDraining";
+import { useLevel } from "@/hooks/useLevel";
 import { WaveformBars } from "@/components/WaveformBars";
 import { TranscriptionPanel } from "@/components/TranscriptionPanel";
-import { MeetingTypeSelector } from "@/components/MeetingTypeSelector";
 import { DetectionBanner } from "@/components/DetectionBanner";
-import type { MeetingType } from "@/types";
+import { PostRecordingPanel } from "@/components/PostRecordingPanel";
+import type { CalendarLink, CalendarMeeting, Meeting, MeetingType } from "@/types";
+import { MEETING_TYPE_LABELS } from "@/types";
+import type { CalendarMeetingsState } from "@/hooks/useCalendarMeetings";
+import { toCalendarLink } from "@/services/calendarService";
+import { listMeetings } from "@/services/storageService";
+
+// ─── Medidores ao vivo (assinam o nível sozinhos — ver hooks/useLevel.ts) ─────
+
+interface LiveWaveformProps {
+  event: "audio-level" | "mic-level";
+  isActive: boolean;
+  color: string;
+  barCount?: number;
+  className?: string;
+  "aria-label": string;
+}
+
+const LiveWaveform = React.memo(function LiveWaveform(props: LiveWaveformProps) {
+  const level = useLevel(props.event, props.isActive);
+  return (
+    <WaveformBars
+      level={props.isActive ? level : 0}
+      isActive={props.isActive}
+      color={props.color}
+      barCount={props.barCount}
+      className={props.className}
+      aria-label={props["aria-label"]}
+    />
+  );
+});
 
 function formatDuration(s: number): string {
   const m = Math.floor(s / 60).toString().padStart(2, "0");
@@ -22,324 +58,423 @@ function formatDuration(s: number): string {
   return `${m}:${sec}`;
 }
 
+function hhmm(iso: string | null | undefined): string {
+  if (!iso) return "";
+  return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+const TYPE_CHIPS: MeetingType[] = ["general", "commercial", "one_on_one", "standup", "retrospective", "interview"];
+
 interface MainPageProps {
   onMeetingSaved?: (meetingId: string) => void;
   /** Callback para informar App.tsx se está gravando (para Navigation indicator) */
   onRecordingChange?: (isRecording: boolean) => void;
+  /** Agenda do Outlook (via JGRC) — reuniões para gravar vinculado */
+  calendar?: CalendarMeetingsState;
+  /** Abre uma reunião no Histórico */
+  onOpenMeeting?: (meetingId: string) => void;
 }
 
-export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingChange }) => {
+/** Gravação que acabou de parar e está sendo finalizada */
+interface PostState {
+  meetingId: string;
+  link: CalendarLink | null;
+  duration: number;
+}
+
+export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingChange, calendar, onOpenMeeting }) => {
   const [captureState, captureActions] = useAudioCapture();
   const [transcriptionState, transcriptionActions] = useTranscription();
+  const draining = useDraining();
 
-  const [meetingType, setMeetingType] = useState<MeetingType>('general');
+  const [meetingType, setMeetingType] = useState<MeetingType>("general");
   const [micActive, setMicActive] = useState(false);
+  const [activeLink, setActiveLink] = useState<CalendarLink | null>(null);
+  const [post, setPost] = useState<PostState | null>(null);
+  const [recent, setRecent] = useState<Meeting[]>([]);
 
-  const { isCapturing, audioLevel, micLevel, micMuted, processingSource, error, duration, isPaused } = captureState;
+  const { isCapturing, micMuted, processingSource, error, duration, isPaused } = captureState;
 
   // Reporta estado de gravação ao App.tsx (para o indicador na Navigation)
   useEffect(() => {
     onRecordingChange?.(isCapturing);
   }, [isCapturing, onRecordingChange]);
 
-  // Detecta se o microfone está ativo na sessão atual.
-  // Uma vez que recebe sinal do mic (micLevel > threshold), marca como ativo
-  // e só reseta quando a captura para.
+  // Microfone "ativo" na sessão: marca na primeira vez que chega sinal.
   useEffect(() => {
     if (!isCapturing) {
       setMicActive(false);
-    } else if (micLevel > 0.001) {
-      setMicActive(true);
+      return;
     }
-  }, [isCapturing, micLevel]);
-  const { transcript } = transcriptionState;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<number>("mic-level", (e) => {
+      if (e.payload > 0.001) setMicActive(true);
+    })
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
+  }, [isCapturing]);
 
   const { detectedApps, showBanner, dismiss } = useDetection(isCapturing);
 
-  // Escuta atalho global (toggle-recording)
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    listen<void>('toggle-recording', () => {
-      if (isCapturing) {
-        handleStop();
-      } else {
-        handleStart();
-      }
-    }).then(fn => { unlisten = fn; }).catch(console.error);
-    return () => { unlisten?.(); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isCapturing]);
+  // Últimas gravações (tela inicial)
+  const loadRecent = useCallback(() => {
+    listMeetings().then((list) => setRecent(list.slice(0, 4))).catch(console.error);
+  }, []);
+  useEffect(() => { loadRecent(); }, [loadRecent, post]);
 
-  // Escuta atalho global (toggle-mic-mute)
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    listen<void>('toggle-mic-mute', () => {
-      if (isCapturing) {
-        captureActions.toggleMicMute();
-      }
-    }).then(fn => { unlisten = fn; }).catch(console.error);
-    return () => { unlisten?.(); };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isCapturing, captureActions]);
+  // ── Iniciar / parar ─────────────────────────────────────────────────────────
 
-  // Escuta atalho global (toggle-pause)
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    listen<void>('toggle-pause', () => {
-      if (isCapturing) captureActions.togglePause();
-    }).then(fn => { unlisten = fn; }).catch(console.error);
-    return () => { unlisten?.(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isCapturing, captureActions]);
-
-  const handleStart = useCallback(async () => {
-    await captureActions.start(meetingType);
+  // `link`: reunião da agenda do Outlook — a gravação nasce vinculada (tipo Comercial)
+  const handleStart = useCallback(async (link?: CalendarLink | null) => {
+    setPost(null);
+    setActiveLink(link ?? null);
+    await captureActions.start(link ? "commercial" : meetingType, link ?? null);
     transcriptionActions.clearTranscript();
     transcriptionActions.unmuteUpdates();
     invoke("open_compliance_window").catch(console.error);
   }, [captureActions, transcriptionActions, meetingType]);
 
   const handleStop = useCallback(async () => {
-    // Apenas chama stop — o cleanup (muteUpdates, clearTranscript, onMeetingSaved)
-    // é feito pelo listener de "recording-stopped" abaixo, o que cobre tanto
-    // o stop pelo botão principal quanto pelo compliance overlay.
-    // O backend fecha a janela de conformidade diretamente em stop_capture.
+    // O cleanup (e a tela "Finalizando") vem do listener de "recording-stopped",
+    // que cobre o stop pelo botão, pelo overlay e pelo atalho.
     await captureActions.stop();
   }, [captureActions]);
 
-  // Cleanup único para qualquer origem de stop (botão, compliance, atalho)
+  // Atalhos globais
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<void>("toggle-recording", () => {
+      if (isCapturing) handleStop();
+      else handleStart();
+    }).then((fn) => { unlisten = fn; }).catch(console.error);
+    return () => { unlisten?.(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCapturing]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<void>("toggle-mic-mute", () => {
+      if (isCapturing) captureActions.toggleMicMute();
+    }).then((fn) => { unlisten = fn; }).catch(console.error);
+    return () => { unlisten?.(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCapturing, captureActions]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<void>("toggle-pause", () => {
+      if (isCapturing) captureActions.togglePause();
+    }).then((fn) => { unlisten = fn; }).catch(console.error);
+    return () => { unlisten?.(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCapturing, captureActions]);
+
+  // Parou (qualquer origem): abre "Finalizando" se a reunião foi salva
+  const lastDuration = React.useRef(0);
+  lastDuration.current = duration || lastDuration.current;
+  const linkRef = React.useRef<CalendarLink | null>(null);
+  linkRef.current = activeLink;
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     listen<string>("recording-stopped", (e) => {
-      // Payload vazio = parou sem salvar (transcrição vazia) — não notifica como reunião salva
-      if (e.payload) onMeetingSaved?.(e.payload);
+      if (e.payload) {
+        onMeetingSaved?.(e.payload);
+        setPost({ meetingId: e.payload, link: linkRef.current, duration: lastDuration.current });
+      }
+      setActiveLink(null);
       transcriptionActions.muteUpdates();
       transcriptionActions.clearTranscript();
-    }).then(fn => { unlisten = fn; }).catch(console.error);
+    }).then((fn) => { unlisten = fn; }).catch(console.error);
     return () => { unlisten?.(); };
   }, [onMeetingSaved, transcriptionActions]);
 
-  return (
-    <div className="flex flex-col h-full bg-surface-50 dark:bg-[#0c0f17]">
-      {/* Header */}
-      <div className="bg-white dark:bg-surface-900/50 border-b border-surface-100 dark:border-surface-800/50 px-6 py-4 flex-shrink-0">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-lg font-bold text-surface-900 dark:text-surface-100">JGP Meeting</h1>
-            <p className="text-xs text-surface-500 dark:text-surface-500 mt-0.5">
-              Transcrição inteligente de reuniões em tempo real
-            </p>
-          </div>
+  // Aviso da agenda ("Gravar reunião com X?") → inicia a gravação já vinculada
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<CalendarLink>("start-linked-recording", (e) => {
+      if (isCapturing) return;
+      getCurrentWindow().setFocus().catch(() => {});
+      handleStart(e.payload);
+    })
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
+  }, [isCapturing, handleStart]);
 
-          {/* Indicador de status (só durante gravação) */}
-          {isCapturing && (
-            <div className="flex items-center gap-3 px-4 py-2 bg-primary-50 dark:bg-primary-500/10 border border-primary-200 dark:border-primary-500/20 rounded-xl" aria-live="polite" aria-label="Status de gravação">
-              <AudioIndicator isActive level={audioLevel} size="md" />
-              <div>
-                <div className="flex items-center gap-2">
-                  <p className="text-xs font-semibold text-primary-700 dark:text-primary-400">Ouvindo...</p>
-                  <span className={clsx(
-                    "text-xs font-mono font-semibold tabular-nums",
-                    isPaused ? "text-amber-500 dark:text-amber-400" : "text-primary-600 dark:text-primary-400"
-                  )}>
-                    {formatDuration(duration)}
-                  </span>
-                </div>
-                <p className="text-[10px] text-primary-500 dark:text-primary-500/70">
-                  {isPaused ? "Pausado" : processingSource ? "Transcrevendo chunk..." : "Aguardando fala"}
-                </p>
-              </div>
-            </div>
-          )}
+  // Rascunho enviado: atualiza a agenda (a reunião sai de "a gravar")
+  const refreshCalendar = calendar?.refresh;
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen("calendar-draft-sent", () => refreshCalendar?.(false))
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
+  }, [refreshCalendar]);
+
+  // Reuniões da agenda de hoje ainda a gravar: de 15 min atrás até o fim do dia
+  const now = Date.now();
+  const today = (calendar?.meetings ?? []).filter((m) => {
+    if (m.status !== "pending") return false;
+    const start = new Date(m.starts_at);
+    return start.getTime() >= now - 15 * 60 * 1000 && start.toDateString() === new Date().toDateString();
+  }).slice(0, 5);
+  const linkedMeeting: CalendarMeeting | undefined = activeLink
+    ? calendar?.meetings.find((m) => m.id === activeLink.id)
+    : undefined;
+
+  // ── Cabeçalho ───────────────────────────────────────────────────────────────
+
+  const header = isCapturing ? (
+    <>
+      <div className="min-w-0">
+        <div className="page-title truncate">{activeLink?.subject || "Gravação em andamento"}</div>
+        <div className="page-sub">
+          {activeLink ? `${activeLink.client_name ?? "Reunião da agenda"} · vinculada à agenda` : MEETING_TYPE_LABELS[meetingType]}
         </div>
       </div>
+      <div className="flex-1" />
+      <span className={clsx("tag", isPaused ? "tag-warn" : "tag-red")}>
+        <span className={clsx("w-2 h-2 rounded-full", isPaused ? "bg-amber-500" : "bg-red-500 animate-pulse")} />
+        {isPaused ? "Pausado" : "Gravando"}
+      </span>
+    </>
+  ) : (
+    <>
+      <div>
+        <div className="page-title">{post ? "Finalizando" : "Gravar"}</div>
+        <div className="page-sub">{post ? (post.link?.subject ?? "Gravação encerrada") : "Transcrição em tempo real · Teams, Zoom, Meet ou presencial"}</div>
+      </div>
+      <div className="flex-1" />
+      {!post && <span className="tag tag-green"><Check className="w-3 h-3" /> Pronto para gravar</span>}
+    </>
+  );
 
-      {/* Banner de detecção */}
-      {showBanner && (
-        <div className="mx-6 mt-4 flex-shrink-0">
-          <DetectionBanner
-            apps={detectedApps}
-            onStartRecording={handleStart}
-            onDismiss={dismiss}
-          />
-        </div>
-      )}
+  return (
+    <div className="flex flex-col h-full bg-surface-100 dark:bg-surface-950">
+      <div className="page-header">{header}</div>
 
-      {/* Barra de erro */}
+      {/* Avisos */}
       {error && (
-        <div className="mx-6 mt-4 flex items-start gap-2 p-3 bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/20 rounded-xl text-sm text-red-700 dark:text-red-400 animate-fade-in flex-shrink-0">
+        <div className="mx-6 mt-4 flex items-start gap-2 p-3 rounded-xl text-sm bg-red-500/10 text-red-700 dark:text-red-400 flex-shrink-0">
           <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
           <span className="flex-1">{error}</span>
-          <button
-            onClick={captureActions.clearError}
-            className="text-red-400 hover:text-red-600 dark:hover:text-red-300 transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <button onClick={captureActions.clearError} className="opacity-60 hover:opacity-100"><X className="w-4 h-4" /></button>
+        </div>
+      )}
+      {showBanner && !isCapturing && !post && (
+        <div className="mx-6 mt-4 flex-shrink-0">
+          <DetectionBanner apps={detectedApps} onStartRecording={() => handleStart()} onDismiss={dismiss} />
         </div>
       )}
 
-      {/* Controle Principal */}
-      <div className="px-6 pt-4 pb-2 flex-shrink-0">
-        <div className="bg-white dark:bg-surface-800/60 border border-surface-100 dark:border-surface-700/50 rounded-2xl p-5 shadow-card dark:shadow-none">
-          <div className="flex items-center gap-5">
-            {/* Botão Start/Stop */}
-            <button
-              onClick={isCapturing ? handleStop : handleStart}
-              className={clsx(
-                "flex items-center gap-2.5 px-6 py-3 rounded-xl font-semibold text-sm",
-                "transition-all duration-200 shadow-sm focus:outline-none",
-                "focus:ring-2 focus:ring-offset-2 dark:focus:ring-offset-surface-800",
-                isCapturing
-                  ? "bg-red-500 text-white hover:bg-red-600 focus:ring-red-500"
-                  : "bg-primary-500 text-white hover:bg-primary-600 focus:ring-primary-500"
-              )}
-            >
-              {isCapturing ? (
-                <>
-                  <MicOff className="w-4 h-4" />
-                  Stop Listening
-                </>
-              ) : (
-                <>
-                  <Mic className="w-4 h-4" />
-                  Start Listening
-                </>
-              )}
-            </button>
-
-            {/* Indicadores de áudio: sistema + microfone */}
-            <div className="flex items-center gap-4" role="group" aria-label="Indicadores de nível de áudio">
-              <div className="flex flex-col items-center gap-1">
-                <div className="flex items-center gap-1.5" aria-label={isCapturing ? `Áudio do sistema ativo` : "Áudio do sistema inativo"}>
-                  <Volume2 className={clsx(
-                    "w-3.5 h-3.5",
-                    isCapturing ? "text-primary-500" : "text-surface-400 dark:text-surface-600"
-                  )} aria-hidden="true" />
-                  <WaveformBars
-                    level={audioLevel}
-                    isActive={isCapturing}
-                    color="bg-blue-500"
-                    aria-label="Nível do áudio do sistema"
-                  />
-                </div>
-                <span className="text-[10px] text-surface-400 dark:text-surface-500 font-mono" aria-hidden="true">
-                  {isCapturing ? "Sistema" : "Inativo"}
+      <div className="flex-1 min-h-0 overflow-auto p-6">
+        {isCapturing ? (
+          /* ── Gravando ─────────────────────────────────────────────────── */
+          <div className="grid grid-cols-[1fr_320px] gap-5 h-full">
+            <div className="card flex flex-col min-h-0">
+              <div className="flex items-center gap-3.5 px-5 py-4 border-b border-surface-200 dark:border-surface-800">
+                <span className={clsx("w-2.5 h-2.5 rounded-full", isPaused ? "bg-amber-500" : "bg-red-500 animate-pulse")} />
+                <span className="font-mono text-[26px] font-semibold tracking-tight tabular-nums text-surface-950 dark:text-surface-100">
+                  {formatDuration(duration)}
                 </span>
+                <LiveWaveform event="audio-level" isActive={!isPaused} color="bg-primary-500" barCount={40}
+                              className="flex-1 h-8" aria-label="Nível do áudio" />
+                <span className="tag"><Sparkles className="w-3 h-3" />{isPaused ? "Pausado" : processingSource ? "Transcrevendo…" : "Ouvindo"}</span>
               </div>
+              <div className="flex-1 min-h-0">
+                <TranscriptionPanel
+                  segments={transcriptionState.segments}
+                  meetingId={null}
+                  isCapturing={isCapturing}
+                  processingSource={processingSource}
+                  duration={duration}
+                  className="h-full !border-0 !shadow-none !rounded-none !bg-transparent"
+                />
+              </div>
+              <div className="flex items-center gap-2 px-5 py-3.5 border-t border-surface-200 dark:border-surface-800">
+                <button className={clsx("btn", micMuted && "!text-red-500")} onClick={captureActions.toggleMicMute}>
+                  {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}{micMuted ? "Mic mutado" : "Mutar mic"}
+                </button>
+                <button className={clsx("btn", isPaused && "!text-amber-500")} onClick={captureActions.togglePause}>
+                  {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}{isPaused ? "Retomar" : "Pausar"}
+                </button>
+                <div className="flex-1" />
+                <span className="text-xs text-surface-500">Ctrl Shift R para parar</span>
+                <button className="btn btn-danger" onClick={handleStop}>
+                  <Square className="w-4 h-4" /> Parar e finalizar
+                </button>
+              </div>
+            </div>
 
-              {/* Indicador de microfone (aparece quando mic está captando) */}
-              {isCapturing && micActive && (
-                <div className="flex flex-col items-center gap-1 animate-fade-in" aria-label={micMuted ? "Microfone silenciado" : "Microfone ativo"}>
-                  <div className="flex items-center gap-1.5">
-                    <Mic className={clsx(
-                      "w-3.5 h-3.5",
-                      micMuted ? "text-surface-400 dark:text-surface-600" : "text-blue-500"
-                    )} aria-hidden="true" />
-                    <WaveformBars
-                      level={micMuted ? 0 : micLevel}
-                      isActive={isCapturing && !micMuted}
-                      color="bg-emerald-500"
-                      aria-label="Nível do microfone"
-                    />
-                  </div>
-                  <span className={clsx(
-                    "text-[10px] font-mono",
-                    micMuted
-                      ? "text-surface-400 dark:text-surface-600 line-through"
-                      : "text-blue-400 dark:text-blue-500"
-                  )} aria-hidden="true">
-                    Microfone
-                  </span>
+            <div className="flex flex-col gap-4 min-h-0">
+              <div className="card p-4 flex flex-col gap-3">
+                <div className="flex items-center gap-2 font-semibold text-sm text-surface-900 dark:text-surface-100">
+                  <Link2 className="w-4 h-4" /> {activeLink ? "Reunião vinculada" : "Sem reunião vinculada"}
                 </div>
-              )}
-
-              {/* Botão Mutar/Desmutar microfone */}
-              {isCapturing && (
-                <button
-                  onClick={captureActions.toggleMicMute}
-                  title={micMuted ? "Desmutar microfone" : "Mutar microfone"}
-                  className={clsx(
-                    "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium",
-                    "transition-all duration-150 border",
-                    micMuted
-                      ? "bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-500/20"
-                      : "bg-surface-50 dark:bg-surface-700/50 border-surface-200 dark:border-surface-600 text-surface-600 dark:text-surface-300 hover:bg-surface-100 dark:hover:bg-surface-700"
-                  )}
-                >
-                  {micMuted ? (
-                    <>
-                      <VolumeX className="w-3.5 h-3.5" />
-                      Mic Off
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="w-3.5 h-3.5" />
-                      Mic On
-                    </>
-                  )}
-                </button>
-              )}
-
-              {/* Botão Pausar/Retomar transcrição */}
-              {isCapturing && (
-                <button
-                  onClick={captureActions.togglePause}
-                  title={isPaused ? "Retomar transcrição (Ctrl+Shift+P)" : "Pausar transcrição (Ctrl+Shift+P)"}
-                  className={clsx(
-                    "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium",
-                    "transition-all duration-150 border",
-                    isPaused
-                      ? "bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20 text-amber-600 dark:text-amber-400 hover:bg-amber-100 dark:hover:bg-amber-500/20"
-                      : "bg-surface-50 dark:bg-surface-700/50 border-surface-200 dark:border-surface-600 text-surface-600 dark:text-surface-300 hover:bg-surface-100 dark:hover:bg-surface-700"
-                  )}
-                >
-                  {isPaused ? (
-                    <>
-                      <Play className="w-3.5 h-3.5" />
-                      Retomar
-                    </>
-                  ) : (
-                    <>
-                      <Pause className="w-3.5 h-3.5" />
-                      Pausar
-                    </>
-                  )}
-                </button>
-              )}
+                {activeLink ? (
+                  <>
+                    {activeLink.client_name && <Row k="Cliente" v={<b>{activeLink.client_name}</b>} />}
+                    {linkedMeeting && <Row k="Horário" v={<span className="font-mono">{hhmm(linkedMeeting.starts_at)}–{hhmm(linkedMeeting.ends_at)}</span>} />}
+                    <Row k="Destino" v="Rascunho no JGRC" />
+                    {linkedMeeting && linkedMeeting.attendees.length > 0 && (
+                      <div className="flex flex-col gap-2 pt-1">
+                        {linkedMeeting.attendees.slice(0, 6).map((a) => (
+                          <div key={a.email} className="flex items-center gap-2 text-[13px] text-surface-800 dark:text-surface-200">
+                            <span className="w-6 h-6 rounded-full bg-surface-200 dark:bg-surface-700 flex items-center justify-center text-[10px] font-bold">
+                              {(a.name || a.email)[0].toUpperCase()}
+                            </span>
+                            <span className="truncate">{a.name || a.email}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-[13px] text-surface-500 leading-relaxed">
+                    Gravação avulsa. Depois você pode exportar para o JGRC pelo Histórico.
+                  </p>
+                )}
+              </div>
+              <div className="card p-4 flex flex-col gap-2.5">
+                <div className="font-semibold text-sm text-surface-900 dark:text-surface-100">Fontes de áudio</div>
+                <div className="flex items-center gap-2 text-[13px]">
+                  <Volume2 className="w-4 h-4 text-blue-500" /><span className="w-20">Sistema</span>
+                  <LiveWaveform event="audio-level" isActive color="bg-blue-500" aria-label="Nível do sistema" />
+                </div>
+                <div className="flex items-center gap-2 text-[13px]">
+                  <Mic className={clsx("w-4 h-4", micMuted ? "text-surface-400" : "text-emerald-500")} />
+                  <span className="w-20">{micMuted ? "Mic mutado" : micActive ? "Microfone" : "Mic (sem sinal)"}</span>
+                  <LiveWaveform event="mic-level" isActive={!micMuted} color="bg-emerald-500" aria-label="Nível do microfone" />
+                </div>
+              </div>
             </div>
           </div>
+        ) : post ? (
+          /* ── Finalizando ──────────────────────────────────────────────── */
+          <PostRecordingPanel
+            meetingId={post.meetingId}
+            link={post.link}
+            durationSecs={post.duration}
+            draining={draining.isDraining && (draining.meetingId === post.meetingId || draining.meetingId === null)}
+            drainDone={draining.total - draining.pending}
+            drainTotal={draining.total}
+            onOpenMeeting={(id) => { setPost(null); onOpenMeeting?.(id); }}
+            onDismiss={() => setPost(null)}
+          />
+        ) : (
+          /* ── Pronto para gravar ───────────────────────────────────────── */
+          <div className="grid grid-cols-[1fr_340px] gap-5">
+            <div className="flex flex-col gap-5">
+              <div className="card p-6 flex flex-col gap-5">
+                <div className="flex items-center gap-4">
+                  <button
+                    onClick={() => handleStart()}
+                    className="w-16 h-16 rounded-full bg-primary-500 hover:bg-primary-600 text-white flex items-center justify-center shadow-lg shadow-primary-500/30 transition-transform hover:scale-105 focus:outline-none"
+                    title="Começar a gravar"
+                  >
+                    <Mic className="w-7 h-7" />
+                  </button>
+                  <div>
+                    <div className="text-[22px] font-semibold tracking-tight text-surface-950 dark:text-surface-100">Começar a gravar</div>
+                    <div className="text-sm text-surface-500">
+                      Captura o áudio da chamada e o seu microfone. <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-surface-100 dark:bg-surface-800 border border-surface-200 dark:border-surface-700">Ctrl Shift R</span>
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-surface-500 mb-2">Tipo de reunião (define o modelo do resumo)</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {TYPE_CHIPS.map((t) => (
+                      <button key={t} className={clsx("chip", meetingType === t && "chip-on")} onClick={() => setMeetingType(t)}>
+                        {MEETING_TYPE_LABELS[t]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
 
-          {/* Seletor de tipo */}
-          <div className="mt-4 pt-4 border-t border-surface-100 dark:border-surface-700/50">
-            <MeetingTypeSelector
-              value={meetingType}
-              onChange={setMeetingType}
-              disabled={isCapturing}
-            />
+              <div className="card p-5">
+                <div className="flex items-center gap-2 mb-2 font-semibold text-sm text-surface-900 dark:text-surface-100">
+                  <History className="w-4 h-4" /> Últimas gravações
+                </div>
+                {recent.length === 0 ? (
+                  <p className="text-[13px] text-surface-500 py-2">Nenhuma gravação ainda.</p>
+                ) : recent.map((m) => (
+                  <button key={m.id} onClick={() => onOpenMeeting?.(m.id)}
+                          className="w-full flex items-center gap-3 py-2.5 border-t first:border-t-0 border-surface-200 dark:border-surface-800 text-left hover:opacity-80">
+                    <span className="font-mono text-xs text-surface-500 w-12">{hhmm(m.started_at)}</span>
+                    <span className="flex-1 min-w-0 truncate text-[13.5px] font-medium text-surface-900 dark:text-surface-100">{m.title}</span>
+                    <MeetingStatusTag meeting={m} />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="card self-start overflow-hidden">
+              <div className="flex items-center gap-2 px-4 pt-4 font-semibold text-sm text-surface-900 dark:text-surface-100">
+                <CalendarDays className="w-4 h-4" /> Agenda de hoje <span className="font-normal text-surface-500">· Outlook</span>
+              </div>
+              <div className="mt-2.5">
+                {calendar?.error ? (
+                  <p className="px-4 pb-4 text-[12.5px] text-surface-500 leading-relaxed">
+                    Entre no JGRC (Configurações → JGRC) para ver sua agenda aqui.
+                  </p>
+                ) : calendar?.calendarShared === false ? (
+                  <p className="px-4 pb-4 text-[12.5px] text-surface-500 leading-relaxed">
+                    Sua agenda ainda não está compartilhada com <b>ri@jgp.com.br</b>. No Outlook: compartilhar calendário →
+                    ri@jgp.com.br → "Pode exibir todos os detalhes".
+                  </p>
+                ) : today.length === 0 ? (
+                  <p className="px-4 pb-4 text-[12.5px] text-surface-500">Nenhuma reunião para gravar hoje.</p>
+                ) : today.map((m) => {
+                  const start = new Date(m.starts_at).getTime();
+                  const isNow = now >= start - 5 * 60 * 1000 && now <= start + 30 * 60 * 1000;
+                  return (
+                    <div key={m.id} className={clsx("flex items-center gap-3 px-4 py-3 border-t first:border-t-0 border-surface-200 dark:border-surface-800",
+                                                   isNow && "border-l-[3px] border-l-primary-500 bg-primary-500/10")}>
+                      <div className="w-12 text-center flex-shrink-0">
+                        <div className="font-mono font-semibold text-sm text-surface-950 dark:text-surface-100">{hhmm(m.starts_at)}</div>
+                        <div className="text-[11px] text-surface-500">{isNow ? "agora" : m.ends_at ? `até ${hhmm(m.ends_at)}` : ""}</div>
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="font-semibold text-[13.5px] truncate text-surface-900 dark:text-surface-100">{m.subject || "Reunião"}</div>
+                        <div className="text-xs text-surface-500 truncate">
+                          {m.client?.name ?? m.attendees.map((a) => a.name || a.email).slice(0, 2).join(", ")}{m.online ? " · Teams" : ""}
+                        </div>
+                      </div>
+                      <button className={clsx("btn btn-sm", isNow && "btn-accent")} onClick={() => handleStart(toCalendarLink(m))}>
+                        <Mic className="w-3 h-3" /> Gravar
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="px-4 py-3.5 text-[12px] text-surface-500 leading-relaxed border-t border-surface-200 dark:border-surface-800 flex gap-1.5">
+                <Link2 className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                Gravações iniciadas daqui já nascem vinculadas à reunião e viram rascunho no JGRC ao final.
+              </div>
+            </div>
           </div>
-
-          {/* Dica */}
-          {!isCapturing && !transcript && (
-            <p className="mt-3 text-xs text-surface-400 dark:text-surface-500 leading-relaxed">
-              Inicie uma chamada no Zoom, Google Meet ou Teams, depois clique em
-              Start Listening para transcrever automaticamente.
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* Área de conteúdo: Transcrição */}
-      <div className="flex-1 px-6 pb-6 min-h-0 mt-2">
-        <TranscriptionPanel
-          segments={transcriptionState.segments}
-          meetingId={null}
-          isCapturing={isCapturing}
-          processingSource={processingSource}
-          duration={duration}
-          className="h-full"
-        />
+        )}
       </div>
     </div>
   );
+};
+
+const Row: React.FC<{ k: string; v: React.ReactNode }> = ({ k, v }) => (
+  <div className="flex gap-2.5 text-[12.5px]">
+    <span className="w-[72px] flex-shrink-0 text-surface-500">{k}</span>
+    <span className="text-surface-800 dark:text-surface-200 min-w-0">{v}</span>
+  </div>
+);
+
+/** Status da reunião no CRM: registrada / rascunho / local */
+export const MeetingStatusTag: React.FC<{ meeting: Meeting }> = ({ meeting }) => {
+  if (meeting.jgrc_event_id) return <span className="tag tag-green"><Check className="w-3 h-3" /> Registrada</span>;
+  if (meeting.jgrc_draft_url) return <span className="tag tag-warn">Rascunho no JGRC</span>;
+  return <span className="tag">Local</span>;
 };

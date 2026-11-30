@@ -328,6 +328,67 @@ pub async fn generate_summary(
     Ok(summary)
 }
 
+// ─── Ações / próximos passos (rascunho para o JGRC) ─────────────────────────
+
+/// Próximo passo combinado na reunião. Vira tarefa no rascunho do JGRC.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ActionItem {
+    pub title: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// AAAA-MM-DD, só quando um prazo foi dito
+    #[serde(default)]
+    pub due: Option<String>,
+}
+
+/// Extrai os próximos passos combinados (quem faz o quê, até quando).
+pub async fn extract_actions(
+    transcript: &str,
+    segments: Option<&[TranscriptSegment]>,
+    summary: &str,
+    api_key: &str,
+    model: &str,
+    endpoint: &str,
+) -> Result<Vec<ActionItem>> {
+    if transcript.trim().len() < 50 {
+        return Ok(Vec::new());
+    }
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let system = format!(
+        r#"Você extrai os próximos passos combinados numa reunião de trabalho de uma gestora de investimentos.
+Data de hoje: {today}.
+
+Responda em JSON com EXATAMENTE este formato:
+{{"actions": [{{"title": "...", "owner": "nome ou null", "due": "AAAA-MM-DD ou null"}}]}}
+
+Regras:
+- Só ações concretas combinadas (enviar material, agendar reunião, responder DDQ, mandar proposta...), não temas discutidos.
+- "title": curto, no infinitivo, em português do Brasil (ex: "Enviar histórico de rentabilidade do fundo").
+- "owner": quem ficou responsável, se foi dito. Na transcrição, [Eu] é o usuário do app e [Outros] são os demais participantes. Se não foi dito, null.
+- "due": só se um prazo foi mencionado; converta para data a partir de hoje (ex: "sexta" → próxima sexta). Senão, null.
+- No máximo 10 ações. Se não houver nenhuma, responda {{"actions": []}}."#
+    );
+
+    let body = segments
+        .filter(|s| !s.is_empty())
+        .map(render_with_speakers)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| transcript.to_string());
+    let user = format!("Resumo da reunião:\n{summary}\n\nTranscrição:\n---\n{body}\n---");
+
+    let content = call_gpt(&system, &user, api_key, model, 1200, endpoint).await?;
+
+    #[derive(Deserialize)]
+    struct ActionsResp {
+        #[serde(default)]
+        actions: Vec<ActionItem>,
+    }
+    let resp: ActionsResp =
+        serde_json::from_str(&content).context(format!("Falha ao parsear ações JSON: {content}"))?;
+    Ok(resp.actions.into_iter().filter(|a| !a.title.trim().is_empty()).take(10).collect())
+}
+
 // ─── Feature 9: E-mail de follow-up ──────────────────────────────────────────
 
 /// Gera um rascunho de e-mail de follow-up baseado no resumo da reunião.

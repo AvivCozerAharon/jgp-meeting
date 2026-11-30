@@ -86,6 +86,44 @@ export interface Meeting {
   jgrc_event_url?: string | null;
   /** Tags associadas à reunião (IDs) */
   tags?: string[];
+  /** Reunião da agenda do Outlook (calendar_meetings no JGRC) a que a gravação foi vinculada */
+  calendar_meeting_id?: number | null;
+  /** Cliente identificado na reunião da agenda */
+  client_name?: string | null;
+  /** Link do rascunho no JGRC (Reuniões do Outlook → Registrar) */
+  jgrc_draft_url?: string | null;
+  /** Próximos passos extraídos pela IA */
+  actions?: ActionItem[] | null;
+}
+
+export interface ActionItem {
+  title: string;
+  owner?: string | null;
+  /** AAAA-MM-DD */
+  due?: string | null;
+}
+
+// ─── Agenda do Outlook (via JGRC) ─────────────────────────────────────────────
+
+/** Reunião da agenda do usuário, como devolvida por GET /api/my_meetings do JGRC */
+export interface CalendarMeeting {
+  id: number;
+  ical_uid: string;
+  subject: string | null;
+  starts_at: string;
+  ends_at: string | null;
+  status: "pending" | "draft" | "registered" | "ignored";
+  online: boolean;
+  client: { id: number; name: string } | null;
+  attendees: { name: string | null; email: string }[];
+  meeting_uuid: string | null;
+}
+
+/** Vínculo enviado ao start_capture para a gravação nascer ligada à reunião da agenda */
+export interface CalendarLink {
+  id: number;
+  subject: string | null;
+  client_name: string | null;
 }
 
 // ─── Calibração ───────────────────────────────────────────────────────────────

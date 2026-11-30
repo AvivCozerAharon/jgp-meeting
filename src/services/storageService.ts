@@ -9,9 +9,18 @@ import type { Meeting, AppSettings, Tag } from "@/types";
 
 /**
  * Lista todas as reuniões salvas, ordenadas da mais recente para a mais antiga.
+ * Versão leve: transcrição e resumo vêm cortados e sem `segments` —
+ * use `getMeeting` para o conteúdo completo.
  */
 export async function listMeetings(): Promise<Meeting[]> {
   return await invoke<Meeting[]>("list_meetings");
+}
+
+/**
+ * IDs das reuniões cujo título ou transcrição completa contém `query`.
+ */
+export async function searchMeetings(query: string): Promise<string[]> {
+  return await invoke<string[]>("search_meetings", { query });
 }
 
 /**

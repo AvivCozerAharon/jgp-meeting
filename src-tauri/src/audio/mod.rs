@@ -553,6 +553,7 @@ pub fn start_capture(
                     .is_ok()
                 {
                     let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                    let mut push_result: Option<chunker::SpeechChunk> = None;
 
                     if !is_silent && !p_data.is_null() && num_frames > 0 {
                         let raw =
@@ -570,7 +571,7 @@ pub fn start_capture(
                         }
 
                         // Envia ao chunker — produz chunk em pausas naturais ou no max.
-                        let push_result = mic_chunker.push(&samples);
+                        push_result = mic_chunker.push(&samples);
 
                         // Check calibration unconditionally — fires on the frame after calibration ends
                         if let Some(cal) = mic_chunker.take_calibration_result() {
@@ -580,46 +581,49 @@ pub fn start_capture(
                             );
                             *state_mic.calibration_result.lock() = Some(cal);
                         }
+                    } else if is_silent && num_frames > 0 {
+                        // Frames com AUDCLNT_BUFFERFLAGS_SILENT: não empurra zeros ao
+                        // buffer, mas conta o tempo como pausa para fechar a frase.
+                        push_result = mic_chunker.push_silence(num_frames as usize * mic_ch as usize);
+                    }
 
-                        if let Some(speech_chunk) = push_result {
-                            if state_mic.is_mic_muted() {
-                                // Descarta silenciosamente quando mic está muted.
+                    let _ = capture_client.ReleaseBuffer(num_frames);
+
+                    if let Some(speech_chunk) = push_result {
+                        if state_mic.is_mic_muted() {
+                            // Descarta silenciosamente quando mic está muted.
+                        } else {
+                            let mut chunk_data = speech_chunk.samples;
+
+                            // Silence gate por RMS (segunda camada, complementar ao VAD).
+                            let chunk_rms = compute_rms(&chunk_data);
+                            if chunk_rms < mic_silence {
+                                log::debug!(
+                                    "Mic: chunk silencioso (RMS={:.4} < {:.4}), descartado",
+                                    chunk_rms,
+                                    mic_silence
+                                );
                             } else {
-                                let mut chunk_data = speech_chunk.samples;
+                                // AGC aplicado DEPOIS do silence check (só em áudio com fala).
+                                if mic_agc {
+                                    apply_auto_gain(&mut chunk_data, mic_gain_max);
+                                }
 
-                                // Silence gate por RMS (segunda camada, complementar ao VAD).
-                                let chunk_rms = compute_rms(&chunk_data);
-                                if chunk_rms < mic_silence {
-                                    log::debug!(
-                                        "Mic: chunk silencioso (RMS={:.4} < {:.4}), descartado",
-                                        chunk_rms,
-                                        mic_silence
-                                    );
-                                } else {
-                                    // AGC aplicado DEPOIS do silence check (só em áudio com fala).
-                                    if mic_agc {
-                                        apply_auto_gain(&mut chunk_data, mic_gain_max);
-                                    }
-
-                                    log::debug!("Mic: chunk enviado (RMS={:.4}, dur={:.2}s)", chunk_rms, speech_chunk.duration_secs);
-                                    let chunk = AudioChunk {
-                                        samples: chunk_data,
-                                        sample_rate: mic_sr,
-                                        channels: mic_ch,
-                                        duration_secs: speech_chunk.duration_secs,
-                                        source: AudioSource::Microphone,
-                                    };
-                                    if mic_tx.send(chunk).is_err() {
-                                        log::warn!("Mic: canal fechado, encerrando captura");
-                                        break;
-                                    }
+                                log::debug!("Mic: chunk enviado (RMS={:.4}, dur={:.2}s)", chunk_rms, speech_chunk.duration_secs);
+                                let chunk = AudioChunk {
+                                    samples: chunk_data,
+                                    sample_rate: mic_sr,
+                                    channels: mic_ch,
+                                    duration_secs: speech_chunk.duration_secs,
+                                    source: AudioSource::Microphone,
+                                };
+                                if mic_tx.send(chunk).is_err() {
+                                    log::warn!("Mic: canal fechado, encerrando captura");
+                                    break;
                                 }
                             }
                         }
                     }
-                    // Frames com AUDCLNT_BUFFERFLAGS_SILENT: NÃO empurra zeros ao chunker.
-
-                    let _ = capture_client.ReleaseBuffer(num_frames);
                 }
             }
 
@@ -755,6 +759,12 @@ pub fn start_capture(
             };
             let mut sys_chunker = chunker::SmartChunker::new(chunker_config, sample_rate, channels);
 
+            // Quando nada está tocando, o loopback não entrega pacotes (ou entrega
+            // buffers marcados como silêncio). Esse tempo conta como pausa para o
+            // chunker fechar a última frase em vez de esperar a próxima fala.
+            let idle_gap = Duration::from_millis(100);
+            let mut last_packet = std::time::Instant::now();
+
             while state.is_capturing() {
                 let pkt_size = match capture_client.GetNextPacketSize() {
                     Ok(n) => n,
@@ -765,69 +775,86 @@ pub fn start_capture(
                     }
                 };
 
+                let mut produced: Option<chunker::SpeechChunk> = None;
+
                 if pkt_size == 0 {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
+                    let idle = last_packet.elapsed();
+                    if idle >= idle_gap {
+                        let frames = (idle.as_secs_f32() * sample_rate as f32) as usize;
+                        produced = sys_chunker.push_silence(frames * channels as usize);
+                        last_packet = std::time::Instant::now();
+                    }
+                    if produced.is_none() {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                } else {
+                    last_packet = std::time::Instant::now();
 
-                let mut p_data: *mut u8 = std::ptr::null_mut();
-                let mut num_frames: u32 = 0;
-                let mut flags: u32 = 0;
+                    let mut p_data: *mut u8 = std::ptr::null_mut();
+                    let mut num_frames: u32 = 0;
+                    let mut flags: u32 = 0;
 
-                match capture_client.GetBuffer(&mut p_data, &mut num_frames, &mut flags, None, None)
-                {
-                    Ok(()) => {
-                        let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                    match capture_client.GetBuffer(&mut p_data, &mut num_frames, &mut flags, None, None)
+                    {
+                        Ok(()) => {
+                            let is_silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
 
-                        if !is_silent && !p_data.is_null() && num_frames > 0 {
-                            let byte_count = num_frames as usize * block_align;
-                            let raw = std::slice::from_raw_parts(p_data, byte_count);
-                            let samples = bytes_to_f32(raw, bits_per_sample);
+                            if !is_silent && !p_data.is_null() && num_frames > 0 {
+                                let byte_count = num_frames as usize * block_align;
+                                let raw = std::slice::from_raw_parts(p_data, byte_count);
+                                let samples = bytes_to_f32(raw, bits_per_sample);
 
-                            if !samples.is_empty() {
-                                let rms = compute_rms(&samples);
-                                {
-                                    let mut lvl = state.current_level.lock();
-                                    *lvl = (*lvl * 0.7 + rms * 0.3).min(1.0);
-                                }
-
-                                // SmartChunker: detecta pausas naturais para cortar chunks
-                                if let Some(speech_chunk) = sys_chunker.push(&samples) {
-                                    let mut chunk_data = speech_chunk.samples;
-
-                                    let rms = compute_rms(&chunk_data);
-                                    if rms >= sys_silence {
-                                        if sys_agc {
-                                            apply_auto_gain(&mut chunk_data, sys_gain_max);
-                                        }
-                                        let chunk = AudioChunk {
-                                            samples: chunk_data,
-                                            sample_rate,
-                                            channels,
-                                            duration_secs: speech_chunk.duration_secs,
-                                            source: AudioSource::System,
-                                        };
-                                        if chunk_tx.send(chunk).is_err() {
-                                            log::warn!("Canal fechado, encerrando captura");
-                                            break;
-                                        }
-                                    } else {
-                                        log::debug!(
-                                            "Chunk silencioso (RMS={:.4} < {:.4}), descartado",
-                                            rms,
-                                            sys_silence
-                                        );
+                                if !samples.is_empty() {
+                                    let rms = compute_rms(&samples);
+                                    {
+                                        let mut lvl = state.current_level.lock();
+                                        *lvl = (*lvl * 0.7 + rms * 0.3).min(1.0);
                                     }
+
+                                    // SmartChunker: detecta pausas naturais para cortar chunks
+                                    produced = sys_chunker.push(&samples);
                                 }
+                            } else if is_silent && num_frames > 0 {
+                                // Silent buffers: sem zero-fill (não dilui o RMS da fala),
+                                // mas o tempo conta como pausa.
+                                produced = sys_chunker.push_silence(num_frames as usize * channels as usize);
+                            }
+
+                            if let Err(e) = capture_client.ReleaseBuffer(num_frames) {
+                                log::warn!("ReleaseBuffer: {:?}", e);
                             }
                         }
-                        // Silent buffers: skip zero-fill to avoid diluting RMS of real speech
-
-                        if let Err(e) = capture_client.ReleaseBuffer(num_frames) {
-                            log::warn!("ReleaseBuffer: {:?}", e);
-                        }
+                        Err(e) => log::warn!("GetBuffer: {:?}", e),
                     }
-                    Err(e) => log::warn!("GetBuffer: {:?}", e),
+                }
+
+                if let Some(speech_chunk) = produced {
+                    let mut chunk_data = speech_chunk.samples;
+
+                    let rms = compute_rms(&chunk_data);
+                    if rms >= sys_silence {
+                        if sys_agc {
+                            apply_auto_gain(&mut chunk_data, sys_gain_max);
+                        }
+                        let chunk = AudioChunk {
+                            samples: chunk_data,
+                            sample_rate,
+                            channels,
+                            duration_secs: speech_chunk.duration_secs,
+                            source: AudioSource::System,
+                        };
+                        if chunk_tx.send(chunk).is_err() {
+                            log::warn!("Canal fechado, encerrando captura");
+                            break;
+                        }
+                    } else {
+                        log::debug!(
+                            "Chunk silencioso (RMS={:.4} < {:.4}), descartado",
+                            rms,
+                            sys_silence
+                        );
+                    }
                 }
             }
 
@@ -929,7 +956,8 @@ fn bytes_to_f32(raw: &[u8], bits_per_sample: u16) -> Vec<f32> {
         24 => raw
             .chunks_exact(3)
             .map(|b| {
-                let v = i32::from_le_bytes([b[0], b[1], b[2], 0]) >> 8;
+                // Bytes nos 3 bytes altos + shift aritmético: mantém o sinal e a escala.
+                let v = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
                 v as f32 / 8_388_608.0
             })
             .collect(),

@@ -81,7 +81,7 @@ interface SegmentRowProps {
   processingSource: "mic" | "system" | null;
 }
 
-const SegmentRow: React.FC<SegmentRowProps> = ({
+const SegmentRowInner: React.FC<SegmentRowProps> = ({
   segment,
   index: _index,
   isLast,
@@ -209,7 +209,10 @@ const SegmentRow: React.FC<SegmentRowProps> = ({
   );
 };
 
-export const TranscriptionPanel: React.FC<TranscriptionPanelProps> = ({
+// memo: as linhas só redesenham quando o próprio segmento (ou seus props) muda.
+const SegmentRow = React.memo(SegmentRowInner);
+
+const TranscriptionPanelInner: React.FC<TranscriptionPanelProps> = ({
   segments,
   legacyTranscript,
   meetingId,
@@ -331,7 +334,7 @@ export const TranscriptionPanel: React.FC<TranscriptionPanelProps> = ({
                 seg.source !== prev.source;
               return (
                 <SegmentRow
-                  key={seg.timestamp_ms.toString()}
+                  key={`${seg.source}-${seg.timestamp_ms}`}
                   segment={seg}
                   index={i}
                   isLast={i === segments.length - 1}
@@ -356,3 +359,7 @@ export const TranscriptionPanel: React.FC<TranscriptionPanelProps> = ({
     </div>
   );
 };
+
+// memo: a transcricao so redesenha quando segments/estado mudam, nao a cada
+// atualizacao dos medidores de nivel da pagina.
+export const TranscriptionPanel = React.memo(TranscriptionPanelInner);

@@ -1,5 +1,5 @@
 // pages/SettingsPage.tsx
-// Página de configurações do aplicativo com abas.
+// Configurações (redesign): seções na coluna da esquerda, conteúdo à direita.
 
 import React, { useState } from "react";
 import { Settings, Keyboard, Link, Cpu } from "lucide-react";
@@ -8,48 +8,51 @@ import { SettingsPanel } from "@/components/SettingsModal";
 
 export type SettingsTab = "config" | "modelos" | "shortcuts" | "jgrc";
 
-const TABS: { id: SettingsTab; label: string; icon: React.ElementType }[] = [
-  { id: "config",    label: "Geral",           icon: Settings },
-  { id: "modelos",   label: "Modelos & APIs",   icon: Cpu },
-  { id: "shortcuts", label: "Atalhos",          icon: Keyboard },
-  { id: "jgrc",      label: "Integração JGRC",  icon: Link },
+const TABS: { id: SettingsTab; label: string; hint: string; icon: React.ElementType }[] = [
+  { id: "config",    label: "Geral",          hint: "Tema, áudio e microfone",        icon: Settings },
+  { id: "modelos",   label: "Modelos & APIs", hint: "Transcrição e resumos",          icon: Cpu },
+  { id: "shortcuts", label: "Atalhos",        hint: "Gravar, mutar e pausar",         icon: Keyboard },
+  { id: "jgrc",      label: "JGRC",           hint: "Login, agenda e exportação",     icon: Link },
 ];
 
 export const SettingsPage: React.FC = () => {
   const [activeTab, setActiveTab] = useState<SettingsTab>("config");
+  const current = TABS.find((t) => t.id === activeTab)!;
 
   return (
-    <div className="flex flex-col h-full bg-surface-50 dark:bg-[#0c0f17]">
-      {/* Header */}
-      <div className="bg-white dark:bg-surface-900/50 border-b border-surface-100 dark:border-surface-800/50 px-6 py-4 flex-shrink-0">
-        <div className="flex items-center gap-2 mb-3">
-          <Settings className="w-5 h-5 text-surface-400 dark:text-surface-500" />
-          <h1 className="text-lg font-bold text-surface-900 dark:text-surface-100">Configurações</h1>
+    <div className="flex flex-col h-full bg-surface-100 dark:bg-surface-950">
+      <div className="page-header">
+        <div>
+          <div className="page-title">Configurações</div>
+          <div className="page-sub">{current.label} · {current.hint}</div>
         </div>
+      </div>
 
-        {/* Tabs */}
-        <div className="flex gap-1">
-          {TABS.map(({ id, label, icon: Icon }) => (
+      <div className="flex-1 min-h-0 flex">
+        <nav className="w-[220px] flex-shrink-0 p-3 flex flex-col gap-0.5 border-r border-surface-200 dark:border-surface-800 bg-white dark:bg-surface-900">
+          {TABS.map(({ id, label, hint, icon: Icon }) => (
             <button
               key={id}
               onClick={() => setActiveTab(id)}
               className={clsx(
-                "flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium transition-all duration-150",
+                "flex items-start gap-2.5 px-3 py-2 rounded-lg text-left transition-colors",
                 activeTab === id
-                  ? "bg-primary-500 text-white shadow-sm"
-                  : "text-surface-500 dark:text-surface-400 hover:bg-surface-100 dark:hover:bg-surface-800 hover:text-surface-700 dark:hover:text-surface-200"
+                  ? "bg-primary-500/10 text-surface-950 dark:text-surface-100"
+                  : "text-surface-600 dark:text-surface-400 hover:bg-surface-100 dark:hover:bg-surface-850"
               )}
             >
-              <Icon className="w-4 h-4" />
-              {label}
+              <Icon className={clsx("w-4 h-4 mt-0.5 flex-shrink-0", activeTab === id && "text-primary-500")} />
+              <span>
+                <span className="block text-[13.5px] font-medium">{label}</span>
+                <span className="block text-[11.5px] text-surface-500">{hint}</span>
+              </span>
             </button>
           ))}
-        </div>
-      </div>
+        </nav>
 
-      {/* Conteúdo */}
-      <div className="flex-1 overflow-y-auto p-6">
-        <SettingsPanel activeTab={activeTab} />
+        <div className="flex-1 overflow-y-auto p-6">
+          <SettingsPanel activeTab={activeTab} className="!max-w-2xl" />
+        </div>
       </div>
     </div>
   );

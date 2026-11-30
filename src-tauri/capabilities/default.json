@@ -2,9 +2,10 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissões padrão da janela principal do JGP Meeting",
-  "windows": ["main"],
+  "windows": ["main", "compliance", "meeting-prompt"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-maximize",

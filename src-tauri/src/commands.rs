@@ -145,32 +145,74 @@ pub struct CalibrationMetrics {
     pub silence_rms: f32,
 }
 
+/// Dados de UMA gravação. Cada `start_capture` cria uma sessão nova e o worker de
+/// transcrição, o autosave e o emissor de níveis guardam a própria referência.
+/// Assim uma gravação iniciada enquanto a anterior ainda drena chunks não mistura
+/// segmentos entre as duas reuniões.
+pub struct CaptureSession {
+    pub meeting_id: String,
+    pub segments: Mutex<Vec<storage::TranscriptSegment>>,
+    /// Transcrição plana (ArcSwap para leitura sem bloquear)
+    pub transcript: ArcSwap<String>,
+}
+
+impl CaptureSession {
+    fn new(meeting_id: String) -> Self {
+        Self {
+            meeting_id,
+            segments: Mutex::new(Vec::new()),
+            transcript: ArcSwap::from_pointee(String::new()),
+        }
+    }
+
+    /// Cópia dos segmentos ordenada por timestamp.
+    fn sorted_segments(&self) -> Vec<storage::TranscriptSegment> {
+        let mut segs = self.segments.lock().clone();
+        segs.sort_by_key(|s| s.timestamp_ms);
+        segs
+    }
+}
+
+fn join_segments(segs: &[storage::TranscriptSegment]) -> String {
+    segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 pub struct AppState {
     pub capture_state: Arc<AudioCaptureState>,
-    /// Lock-free transcript buffer (ArcSwap para escrita sem bloquear leitura)
-    pub transcript: ArcSwap<String>,
-    pub segments: Mutex<Vec<storage::TranscriptSegment>>,
+    /// Sessão da gravação atual (ou da última, depois do stop)
+    pub session: Mutex<Arc<CaptureSession>>,
     pub current_meeting: Mutex<Option<Meeting>>,
     pub capture_start: Mutex<Option<Instant>>,
-    pub stop_tx: Mutex<Option<mpsc::Sender<()>>>,
-    /// ID da reunião sendo drenada (worker processando chunks pendentes após stop).
-    /// Usado para re-salvar a reunião com a transcrição completa após draining.
-    pub draining_meeting_id: Mutex<Option<String>>,
+    /// Avisa o worker de que o stop_capture terminou de salvar a reunião.
+    pub stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub calibration: Mutex<CalibrationMetrics>,
+    /// Reunião da agenda mostrada na janelinha de aviso (get_meeting_prompt)
+    pub meeting_prompt: Mutex<Option<serde_json::Value>>,
+    /// Gravações interrompidas recuperadas no startup, até a UI buscar
+    /// (o evento emitido no setup chega antes do frontend ouvir).
+    pub recovered: Mutex<Vec<storage::RecoveredMeeting>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
             capture_state: Arc::new(AudioCaptureState::new()),
-            transcript: ArcSwap::from_pointee(String::new()),
-            segments: Mutex::new(Vec::new()),
+            session: Mutex::new(Arc::new(CaptureSession::new(String::new()))),
             current_meeting: Mutex::new(None),
             capture_start: Mutex::new(None),
             stop_tx: Mutex::new(None),
-            draining_meeting_id: Mutex::new(None),
             calibration: Mutex::new(CalibrationMetrics::default()),
+            meeting_prompt: Mutex::new(None),
+            recovered: Mutex::new(Vec::new()),
         }
+    }
+
+    fn current_session(&self) -> Arc<CaptureSession> {
+        Arc::clone(&self.session.lock())
+    }
+
+    fn is_current_session(&self, session: &Arc<CaptureSession>) -> bool {
+        Arc::ptr_eq(&self.session.lock(), session)
     }
 }
 
@@ -201,6 +243,236 @@ pub struct MeetingResult {
     pub summary: Option<MeetingSummary>,
 }
 
+// ─── Pipeline de transcrição ─────────────────────────────────────────────────
+
+/// Repassa os chunks da fila síncrona (threads de áudio) para uma fila do tokio,
+/// para o worker esperar com `.await` em vez de bloquear uma thread do runtime.
+/// A fila assíncrona fecha quando as threads de áudio terminam (senders dropados).
+fn forward_chunks(rx: mpsc::Receiver<AudioChunk>) -> tokio::sync::mpsc::UnboundedReceiver<AudioChunk> {
+    let (tx, async_rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(chunk) = rx.recv() {
+            if tx.send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    async_rx
+}
+
+fn emit_processing(app: &AppHandle, source: Option<&str>) {
+    let _ = app.emit("transcription-processing", serde_json::json!({
+        "active": source.is_some(),
+        "source": source
+    }));
+}
+
+/// Transcreve um chunk e insere o segmento na sessão.
+/// Retorna true se obteve texto não-vazio.
+async fn process_chunk(
+    chunk: AudioChunk,
+    chunk_recv_ms: u64,
+    provider: &str,
+    language: &str,
+    api_key: &str,
+    groq_key: &str,
+    session: &CaptureSession,
+    app: &AppHandle,
+) -> bool {
+    let source_str = match chunk.source {
+        AudioSource::Microphone => "mic",
+        AudioSource::System => "system",
+    };
+    emit_processing(app, Some(source_str));
+
+    let wav_bytes = match chunk.to_wav_bytes_whisper() {
+        Ok(b) => b,
+        Err(e) => {
+            log::error!("Erro ao codificar WAV: {e}");
+            emit_processing(app, None);
+            return false;
+        }
+    };
+
+    // Sem prompt: o Whisper trata o prompt como fala anterior e tende a ecoá-lo
+    // em silêncio (loops/hallucinations). Vocabulário/contexto do usuário foram
+    // movidos para o pós-processamento (ai::generate_summary).
+    let result = match provider {
+        "groq" => transcription::transcribe_groq_verbose(wav_bytes, groq_key, Some(language), None).await,
+        _ => transcription::transcribe_audio_verbose(wav_bytes, api_key, Some(language), None).await,
+    };
+
+    // Recarrega a lista de hallucinations a cada chunk para refletir mudanças
+    // sem precisar reiniciar a gravação.
+    let hallucination_patterns: Vec<String> = storage::load_settings()
+        .map(|s| s.hallucination_patterns)
+        .unwrap_or_default();
+
+    let got_text = match result {
+        Ok(tr) if !tr.text.is_empty() => {
+            let text = tr.text.clone();
+            let is_filler = chunk.source == AudioSource::Microphone && {
+                let trimmed = text.trim();
+                trimmed.chars().count() < 5 || is_known_filler(trimmed)
+            };
+            if is_low_quality_transcription(&tr) {
+                log::debug!(
+                    "Low-quality descartado (no_speech_prob={:.2}, avg_logprob={:.2}): {:?}",
+                    tr.no_speech_prob, tr.avg_logprob,
+                    text.chars().take(60).collect::<String>()
+                );
+                false
+            } else if matches_hallucination_pattern(&text, &hallucination_patterns) {
+                log::debug!("Hallucination pattern descartado: {:?}", text.chars().take(60).collect::<String>());
+                false
+            } else if has_repetition_loop(&text) {
+                log::debug!("Repetition loop descartado: {:?}", text.chars().take(80).collect::<String>());
+                false
+            } else if is_filler {
+                log::debug!("Mic filler descartado: {:?}", text.trim());
+                false
+            } else {
+                insert_segment(session, &chunk, chunk_recv_ms, text, app)
+            }
+        }
+        Ok(_) => {
+            log::debug!("Chunk transcrito como vazio (source={:?})", chunk.source);
+            false
+        }
+        Err(e) => {
+            log::error!("Erro na transcrição: {e}");
+            let _ = app.emit("transcription-error", e.to_string());
+            false
+        }
+    };
+
+    emit_processing(app, None);
+    got_text
+}
+
+/// Deduplica e insere o segmento (ordenado por timestamp) na sessão.
+/// Retorna false quando o texto é descartado como duplicado.
+fn insert_segment(
+    session: &CaptureSession,
+    chunk: &AudioChunk,
+    chunk_recv_ms: u64,
+    text: String,
+    app: &AppHandle,
+) -> bool {
+    // Timestamp do início do chunk, a partir do momento em que ele saiu da captura.
+    let chunk_duration_ms = (chunk.duration_secs * 1000.0) as u64;
+    let timestamp_ms = chunk_recv_ms.saturating_sub(chunk_duration_ms);
+
+    let source = match chunk.source {
+        AudioSource::System => "system".to_string(),
+        AudioSource::Microphone => "mic".to_string(),
+    };
+
+    let segment = storage::TranscriptSegment {
+        source: source.clone(),
+        timestamp_ms,
+        text: text.clone(),
+    };
+
+    let flat: String = {
+        let mut segs = session.segments.lock();
+
+        // Dedup: descarta se muito parecido com um segmento recente (mesma fonte:
+        // Jaccard >= 0.85; fonte oposta numa janela de 3 s: Jaccard >= 0.70).
+        // Textos curtos (< 4 palavras) pulam as duas checagens.
+        if text.split_whitespace().count() >= 4 {
+            let is_duplicate = segs.iter()
+                .rev()
+                .find(|s| s.source == source)
+                .map(|prev| jaccard_bigrams(&prev.text, &text) >= 0.85)
+                .unwrap_or(false);
+            let opposite = if source == "mic" { "system" } else { "mic" };
+            let is_cross_dup = !is_duplicate && segs.iter()
+                .rev()
+                .filter(|s| s.source == opposite)
+                .find(|s| timestamp_ms.abs_diff(s.timestamp_ms) < 3000)
+                .map(|prev| jaccard_bigrams(&prev.text, &text) >= 0.70)
+                .unwrap_or(false);
+            if is_duplicate || is_cross_dup {
+                log::debug!(
+                    "Segment deduped (source={}, cross={}): {:?}",
+                    source, is_cross_dup,
+                    text.chars().take(50).collect::<String>()
+                );
+                return false;
+            }
+        }
+
+        let pos = segs.partition_point(|s| s.timestamp_ms <= timestamp_ms);
+        segs.insert(pos, segment.clone());
+        join_segments(&segs)
+    };
+    session.transcript.store(Arc::new(flat));
+
+    let _ = app.emit("transcription-update", &segment);
+    true
+}
+
+/// Gera o resumo automático (Feature 15) da reunião já salva, com a transcrição
+/// completa. Chamado pelo worker DEPOIS do draining e do re-save.
+async fn run_auto_summary(app: &AppHandle, meeting_id: &str) {
+    let settings = storage::load_settings().unwrap_or_default();
+    if !settings.auto_summary {
+        return;
+    }
+    let (api_key, endpoint) = summary_credentials(&settings);
+    if api_key.is_empty() {
+        return;
+    }
+    let Ok(meeting) = storage::load_meeting(meeting_id) else {
+        return;
+    };
+    if meeting.transcript.trim().is_empty() || meeting.summary.is_some() {
+        return;
+    }
+
+    log::info!("Auto-resumo iniciado para reunião {meeting_id}");
+    let _ = app.emit("auto-summary-loading", meeting_id);
+    let meeting_type = meeting.meeting_type.clone().unwrap_or_default();
+    let result = ai::generate_summary(
+        &meeting.transcript,
+        meeting.segments.as_deref(),
+        &api_key,
+        &settings.summary_model,
+        &meeting_type,
+        endpoint,
+        &settings.whisper_prompt,
+        &settings.whisper_glossary,
+        "",
+    )
+    .await;
+
+    match result {
+        Ok(summary) => {
+            let to_save = summary.clone();
+            if let Err(e) = storage::update_meeting(meeting_id, move |m| m.summary = Some(to_save)) {
+                log::error!("Falha ao salvar auto-resumo de {meeting_id}: {e}");
+            }
+            let _ = app.emit(
+                "auto-summary-done",
+                serde_json::json!({ "meeting_id": meeting_id, "summary": summary }),
+            );
+        }
+        Err(e) => {
+            log::error!("Auto-resumo falhou: {e}");
+            let _ = app.emit("auto-summary-error", e.to_string());
+        }
+    }
+}
+
+fn emit_draining(app: &AppHandle, pending: usize, total: usize, meeting_id: Option<&str>) {
+    let _ = app.emit("transcription-draining", serde_json::json!({
+        "pending": pending,
+        "total": total,
+        "meeting_id": meeting_id,
+    }));
+}
+
 // ─── Comandos: Captura de Áudio ───────────────────────────────────────────────
 
 /// Inicia a captura de áudio + pipeline de transcrição.
@@ -212,6 +484,7 @@ pub async fn start_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     meeting_type: Option<MeetingType>,
+    calendar_link: Option<CalendarLink>,
 ) -> Result<(), String> {
     if state.capture_state.is_capturing() {
         return Err("Captura já está em andamento".to_string());
@@ -240,16 +513,24 @@ pub async fn start_capture(
         _ => {}
     }
 
-    // Inicializa reunião com o tipo selecionado
+    // Inicializa reunião com o tipo selecionado e uma sessão nova só dela
     let mut meeting = Meeting::new();
     meeting.meeting_type = meeting_type.or(Some(settings.default_meeting_type.clone()));
+    // Gravação iniciada a partir da agenda do Outlook: já nasce vinculada à reunião
+    if let Some(link) = calendar_link {
+        meeting.calendar_meeting_id = Some(link.id);
+        if let Some(subject) = link.subject.filter(|s| !s.trim().is_empty()) {
+            meeting.title = subject;
+        }
+        meeting.client_name = link.client_name;
+    }
+    let session = Arc::new(CaptureSession::new(meeting.id.clone()));
 
+    *state.session.lock() = Arc::clone(&session);
     *state.current_meeting.lock() = Some(meeting);
-    state.transcript.store(Arc::new(String::new()));
-    state.segments.lock().clear();
     *state.capture_state.calibration_result.lock() = None;
-    *state.capture_start.lock() = Some(Instant::now());
-    let recording_start: Instant = state.capture_start.lock().unwrap();
+    let recording_start = Instant::now();
+    *state.capture_start.lock() = Some(recording_start);
 
     state
         .capture_state
@@ -259,7 +540,7 @@ pub async fn start_capture(
     state.capture_state.set_mic_muted(false);
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<AudioChunk>();
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     *state.stop_tx.lock() = Some(stop_tx);
 
     // Inicia captura de áudio (Feature 1: threshold, Feature 5: mic com config separado)
@@ -278,407 +559,117 @@ pub async fn start_capture(
         gain_max: settings.mic_gain_max,
         silero_model_path: silero_path,
     };
-    audio::start_capture(
-        capture_arc,
-        chunk_tx,
-        system_config,
-        mic_config,
-    )
-    .map_err(|e| format!("Erro ao iniciar captura: {e}"))?;
+    if let Err(e) = audio::start_capture(capture_arc, chunk_tx, system_config, mic_config) {
+        // Sem isso o app ficava preso em "Captura já está em andamento".
+        state.capture_state.is_capturing.store(false, std::sync::atomic::Ordering::SeqCst);
+        *state.capture_start.lock() = None;
+        *state.current_meeting.lock() = None;
+        *state.stop_tx.lock() = None;
+        return Err(format!("Erro ao iniciar captura: {e}"));
+    }
+
+    let mut chunk_rx = forward_chunks(chunk_rx);
 
     // Clona dados necessários para o worker
-    let provider_str     = provider.to_string();
-    let api_key          = settings.openai_api_key.clone();
-    let groq_key         = settings.groq_api_key.clone();
-    let language         = settings.transcription_language.clone();
-    let app_clone        = app.clone();
-    let recording_start  = recording_start;
+    let provider_str = provider.to_string();
+    let api_key      = settings.openai_api_key.clone();
+    let groq_key     = settings.groq_api_key.clone();
+    let language     = settings.transcription_language.clone();
+    let app_clone    = app.clone();
+    let session_w    = Arc::clone(&session);
 
-    // Worker de transcrição
-    // Ao receber sinal de stop, NÃO para imediatamente: drena todos os chunks
-    // pendentes na fila para não perder áudio (especialmente importante com Whisper local).
+    // Worker de transcrição.
     //
-    // Fluxo de draining:
-    //   1. Worker recebe stop signal (stop_rx) ou canal desconecta (chunk_tx dropped)
-    //   2. Aguarda canal desconectar (= thread de áudio terminou e fez flush final)
-    //   3. Coleta TODOS os chunks restantes no canal
-    //   4. Processa sequencialmente com indicador de progresso
-    //   5. Re-salva a reunião com a transcrição completa
-    let transcription_sem = Arc::new(tokio::sync::Semaphore::new(3));
+    //   1. Recebe chunks até a fila fechar (threads de áudio terminaram, depois do
+    //      flush final). Cada chunk vira uma task no JoinSet; o semáforo limita a 3
+    //      chamadas simultâneas à API, em ordem de chegada.
+    //   2. Espera TODAS as tasks (inclusive as que estavam em andamento no stop),
+    //      emitindo o progresso do draining.
+    //   3. Espera o stop_capture terminar de salvar a reunião, re-salva com a
+    //      transcrição completa e só então dispara o auto-resumo.
     tokio::spawn(async move {
-        log::info!("Worker de transcrição iniciado (provider={})", provider_str);
+        let session = session_w;
+        let meeting_id = session.meeting_id.clone();
+        log::info!("Worker de transcrição iniciado (provider={}, reunião={})", provider_str, meeting_id);
 
-        /// Helper: transcreve um chunk e acumula no transcript global.
-        /// Retorna true se obteve texto não-vazio.
-        async fn process_chunk(
-            chunk: AudioChunk,
-            capture_start: Instant,
-            chunk_recv_ms: u64,
-            provider: &str,
-            language: &str,
-            api_key: &str,
-            groq_key: &str,
-            app: &AppHandle,
-        ) -> bool {
-            let source_str = match chunk.source {
-                AudioSource::Microphone => "mic",
-                AudioSource::System => "system",
-            };
-            let _ = app.emit("transcription-processing", serde_json::json!({
-                "active": true,
-                "source": source_str
-            }));
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut in_flight: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
 
-            let wav_bytes = match chunk.to_wav_bytes_whisper() {
-                Ok(b) => b,
-                Err(e) => {
-                    log::error!("Erro ao codificar WAV: {e}");
-                    let _ = app.emit("transcription-processing", serde_json::json!({
-                        "active": false,
-                        "source": null
-                    }));
-                    return false;
-                }
-            };
+        // ── Fase 1: gravação ──────────────────────────────────────────────
+        while let Some(chunk) = chunk_rx.recv().await {
+            while in_flight.try_join_next().is_some() {}
 
-            // Sem prompt: o Whisper trata o prompt como fala anterior e tende a ecoá-lo
-            // em silêncio (loops/hallucinations). Para streaming chunked, ausência de
-            // contexto é a escolha mais segura — trocamos um pouco de continuidade
-            // (capitalização/pontuação no início do chunk) por saída muito mais limpa.
-            // Vocabulário/contexto do usuário foram movidos para o pós-processamento
-            // (ai::generate_summary) onde não causam eco.
-            let app_state = app.state::<AppState>();
-
-            let result = match provider {
-                "groq" => {
-                    transcription::transcribe_groq_verbose(wav_bytes, groq_key, Some(language), None).await
-                }
-                _ => {
-                    transcription::transcribe_audio_verbose(wav_bytes, api_key, Some(language), None).await
-                }
-            };
-
-            // Lê a lista de hallucinations configurável (recarrega settings a cada chunk
-            // para refletir mudanças sem precisar reiniciar a gravação).
-            let hallucination_patterns: Vec<String> = storage::load_settings()
-                .map(|s| s.hallucination_patterns)
-                .unwrap_or_default();
-
-            let got_text = match result {
-                Ok(tr) if !tr.text.is_empty() => {
-                    let text = tr.text.clone();
-                    if is_low_quality_transcription(&tr) {
-                        log::debug!(
-                            "Low-quality descartado (no_speech_prob={:.2}, avg_logprob={:.2}): {:?}",
-                            tr.no_speech_prob, tr.avg_logprob,
-                            &text[..text.len().min(60)]
-                        );
-                        false
-                    } else if matches_hallucination_pattern(&text, &hallucination_patterns) {
-                        log::debug!("Hallucination pattern descartado: {:?}", &text[..text.len().min(60)]);
-                        false
-                    } else if has_repetition_loop(&text) {
-                        log::debug!("Repetition loop descartado: {:?}", &text[..text.len().min(80)]);
-                        false
-                    } else {
-                    let is_filler = chunk.source == AudioSource::Microphone && {
-                        let trimmed = text.trim();
-                        let len = trimmed.chars().count();
-                        len < 5 || is_known_filler(trimmed)
-                    };
-                    if is_filler {
-                        log::debug!("Mic filler descartado: {:?}", text.trim());
-                        false
-                    } else {
-                        // Compute timestamp from chunk_recv_ms (captured before the API call)
-                        let chunk_duration_ms = (chunk.duration_secs * 1000.0) as u64;
-                        let timestamp_ms = chunk_recv_ms.saturating_sub(chunk_duration_ms);
-
-                        let source = match chunk.source {
-                            AudioSource::System => "system".to_string(),
-                            AudioSource::Microphone => "mic".to_string(),
-                        };
-
-                        let segment = storage::TranscriptSegment {
-                            source: source.clone(),
-                            timestamp_ms,
-                            text: text.clone(),
-                        };
-
-                        // Dedup: skip if too similar to a recent segment (same-source Jaccard >= 0.85,
-                        // or cross-stream Jaccard >= 0.70 within a 3 s window).
-                        // Short texts (< 4 words) skip both checks — bigrams unreliable on short strings.
-                        let word_count = text.split_whitespace().count();
-                        let is_duplicate = if word_count < 4 {
-                            false
-                        } else {
-                            let segs = app_state.segments.lock();
-                            segs.iter()
-                                .rev()
-                                .find(|s| s.source == source)
-                                .map(|prev| jaccard_bigrams(&prev.text, &text) >= 0.85)
-                                .unwrap_or(false)
-                        };
-
-                        let is_cross_dup = if !is_duplicate && word_count >= 4 {
-                            let opposite = if source == "mic" { "system" } else { "mic" };
-                            let segs = app_state.segments.lock();
-                            segs.iter()
-                                .rev()
-                                .filter(|s| s.source == opposite)
-                                // Compare against the first (most recent) opposite-source segment in the 3 s window.
-                                .find(|s| timestamp_ms.abs_diff(s.timestamp_ms) < 3000)
-                                .map(|prev| jaccard_bigrams(&prev.text, &text) >= 0.70)
-                                .unwrap_or(false)
-                        } else {
-                            false
-                        };
-
-                        if is_duplicate || is_cross_dup {
-                            log::debug!(
-                                "Segment deduped (source={}, cross={}): {:?}",
-                                source, is_cross_dup,
-                                &text[..text.len().min(50)]
-                            );
-                            let _ = app.emit("transcription-processing", serde_json::json!({
-                                "active": false,
-                                "source": null
-                            }));
-                            return false;
-                        }
-
-                        // Insert sorted by timestamp and update transcript incrementally
-                        let flat: String = {
-                            let mut segs = app_state.segments.lock();
-                            let pos = segs.partition_point(|s| s.timestamp_ms <= timestamp_ms);
-                            segs.insert(pos, segment.clone());
-
-                            let current = app_state.transcript.load();
-                            let current_str = current.as_ref();
-
-                            if segs.len() == 1 {
-                                segment.text.clone()
-                            } else if pos == 0 {
-                                format!("{} {}", segment.text, current_str)
-                            } else if pos >= segs.len() - 1 {
-                                format!("{} {}", current_str, segment.text)
-                            } else {
-                                let before: String = segs[..pos].iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
-                                let after: String = segs[pos+1..].iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
-                                format!("{} {} {}", before, segment.text, after)
-                            }
-                        };
-                        app_state.transcript.store(Arc::new(flat));
-
-                        let _ = app.emit("transcription-update", &segment);
-                        true
-                    }
-                    }
-                }
-                Ok(_) => {
-                    log::debug!("Chunk transcrito como vazio (source={:?})", chunk.source);
-                    false
-                }
-                Err(e) => {
-                    log::error!("Erro na transcrição: {e}");
-                    let _ = app.emit("transcription-error", e.to_string());
-                    false
-                }
-            };
-
-            let _ = app.emit("transcription-processing", serde_json::json!({
-                "active": false,
-                "source": null
-            }));
-            got_text
+            if app_clone.state::<AppState>().capture_state.is_paused() {
+                continue;
+            }
+            let chunk_recv_ms = recording_start.elapsed().as_millis() as u64;
+            let sem2      = Arc::clone(&sem);
+            let app2      = app_clone.clone();
+            let provider2 = provider_str.clone();
+            let lang2     = language.clone();
+            let key2      = api_key.clone();
+            let groq2     = groq_key.clone();
+            let session2  = Arc::clone(&session);
+            in_flight.spawn(async move {
+                let _permit = sem2.acquire_owned().await.expect("Semaphore closed");
+                process_chunk(chunk, chunk_recv_ms, &provider2, &lang2, &key2, &groq2, &session2, &app2).await
+            });
         }
+        log::info!("Captura encerrada — {} chunk(s) ainda em processamento", in_flight.len());
 
-        // ── Fase 1: Processamento normal (durante gravação ativa) ────────
-        // Processa chunks conforme chegam, checando stop signal a cada iteração.
-        // Declared here so chunks dequeued at the moment of stop are not dropped.
-        let mut pre_drain: Vec<AudioChunk> = Vec::new();
-        loop {
-            // Two stop-detection paths:
-            // - This try_recv() handles stop when no chunk is in flight (recv_timeout expires normally).
-            // - The tokio::select! stop arm below handles stop while blocked waiting for a semaphore permit.
-            // Both are needed; removing either creates a stop-delay window.
-            if stop_rx.try_recv().is_ok() {
-                log::info!("Sinal de stop recebido — aguardando thread de áudio finalizar...");
-                break;
-            }
-
-            match chunk_rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(chunk) => {
-                    // Drop chunk silently while paused
-                    if app_clone.state::<AppState>().capture_state.is_paused() {
-                        continue;
-                    }
-                    let chunk_recv_ms = recording_start.elapsed().as_millis() as u64;
-                    let permit = tokio::select! {
-                        p = Arc::clone(&transcription_sem).acquire_owned() => {
-                            p.expect("Semaphore closed")
-                        }
-                        _ = async {
-                            loop {
-                                if !app_clone.state::<AppState>().capture_state.is_capturing
-                                    .load(std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    break;
-                                }
-                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                            }
-                        } => {
-                            // Preserve the chunk already dequeued from chunk_rx — it would otherwise be dropped.
-                            pre_drain.push(chunk);
-                            break;
-                        }
-                    };
-                    let app2      = app_clone.clone();
-                    let provider2 = provider_str.clone();
-                    let lang2     = language.clone();
-                    let key2      = api_key.clone();
-                    let groq2     = groq_key.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit; // released when task ends
-                        process_chunk(
-                            chunk, recording_start, chunk_recv_ms,
-                            &provider2, &lang2, &key2, &groq2, &app2,
-                        ).await;
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    // Canal fechou (thread de áudio terminou) — pular direto ao drain
-                    log::info!("Canal desconectado — thread de áudio já finalizou");
-                    break;
-                }
-            }
-        }
-
-        // ── Fase 2: Esperar thread de áudio terminar (flush do buffer final) ─
-        // A thread de áudio precisa de tempo para fazer o flush do pcm_buffer
-        // restante. Aguardamos o canal desconectar (chunk_tx dropped = thread saiu).
-        // Usamos recv_timeout com limite para não travar infinitamente.
-        // Note: pre_drain was declared before Phase 1 to capture any chunk
-        // dequeued at stop time; Phase 2 appends to it.
-        loop {
-            match chunk_rx.recv_timeout(std::time::Duration::from_secs(15)) {
-                Ok(chunk) => {
-                    // Chunk recebido enquanto esperava a thread de áudio encerrar
-                    pre_drain.push(chunk);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    log::warn!("Timeout esperando thread de áudio — possível travamento");
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    // Thread de áudio encerrou — canal fechado. Drena resíduos.
-                    while let Ok(c) = chunk_rx.try_recv() {
-                        pre_drain.push(c);
-                    }
-                    log::info!("Thread de áudio finalizada — {} chunks coletados no drain", pre_drain.len());
-                    break;
-                }
-            }
-        }
-
-        // ── Fase 3: Processar chunks pendentes (draining) ────────────────
-        let drain_meeting_id: Option<String> = app_clone
-            .state::<AppState>()
-            .draining_meeting_id
-            .lock()
-            .clone();
-
-        if !pre_drain.is_empty() {
-            let total = pre_drain.len();
-            let _ = app_clone.emit("transcription-draining", serde_json::json!({
-                "pending": total,
-                "total": total,
-                "meeting_id": drain_meeting_id,
-            }));
-            log::info!("Draining: processando {} chunks pendentes em paralelo...", total);
-
-            let mut join_set = tokio::task::JoinSet::new();
-
-            for drain_chunk in pre_drain.into_iter() {
-                let app3      = app_clone.clone();
-                let provider3 = provider_str.clone();
-                let lang3     = language.clone();
-                let key3      = api_key.clone();
-                let groq3     = groq_key.clone();
-                let recv_ms   = recording_start.elapsed().as_millis() as u64;
-                let sem3      = Arc::clone(&transcription_sem);  // clone per task
-
-                join_set.spawn(async move {
-                    let _permit = sem3.acquire_owned().await.expect("semaphore closed");
-                    process_chunk(
-                        drain_chunk, recording_start, recv_ms,
-                        &provider3, &lang3, &key3, &groq3, &app3,
-                    ).await
-                });
-            }
-
+        // ── Fase 2: draining ──────────────────────────────────────────────
+        let total = in_flight.len();
+        if total > 0 {
+            emit_draining(&app_clone, total, total, Some(meeting_id.as_str()));
             let mut completed = 0usize;
-            while let Some(_result) = join_set.join_next().await {
+            while in_flight.join_next().await.is_some() {
                 completed += 1;
-                let remaining = total - completed;
-                let _ = app_clone.emit("transcription-draining", serde_json::json!({
-                    "pending": remaining,
-                    "total": total,
-                    "meeting_id": drain_meeting_id,
-                }));
+                emit_draining(&app_clone, total - completed, total, Some(meeting_id.as_str()));
                 log::info!("Drain: {}/{} concluídos", completed, total);
             }
         }
 
-        // ── Fase 4: Finalização ──────────────────────────────────────────
-        // Sinaliza que o draining terminou (meeting_id: null libera o card na UI)
-        let _ = app_clone.emit("transcription-draining", serde_json::json!({
-            "pending": 0,
-            "total": 0,
-            "meeting_id": serde_json::Value::Null,
-        }));
+        // ── Fase 3: re-save + auto-resumo ─────────────────────────────────
+        // O stop_capture avisa (ou dropa o sender) depois de salvar a reunião.
+        let _ = stop_rx.await;
 
-        // Re-salva a reunião com a transcrição completa (incluindo chunks drenados)
-        let app_state = app_clone.state::<AppState>();
-        if let Some(meeting_id) = app_state.draining_meeting_id.lock().take() {
-            let mut final_segs: Vec<storage::TranscriptSegment> = app_state.segments.lock().clone();
-            // Ordena por timestamp para garantir ordem correta independente de chegada
-            final_segs.sort_by_key(|s| s.timestamp_ms);
-            let final_transcript: String = final_segs.iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if let Ok(mut meeting) = storage::load_meeting(&meeting_id) {
-                if !final_segs.is_empty() {
-                    meeting.transcript = final_transcript;
-                    meeting.segments = Some(final_segs);
-                    if let Err(e) = storage::save_meeting(&meeting) {
-                        log::error!("Erro ao re-salvar reunião após draining: {e}");
-                        let _ = app_clone.emit("draining-failed", serde_json::json!({
-                            "meeting_id": meeting_id,
-                            "error": e.to_string()
-                        }));
-                    } else {
-                        log::info!("Reunião {meeting_id} atualizada ({} segmentos)",
-                            meeting.segments.as_ref().map(|s| s.len()).unwrap_or(0));
-                        let _ = app_clone.emit("meeting-updated", serde_json::json!({
-                            "meeting_id": meeting_id,
-                            "transcript_length": meeting.transcript.len()
-                        }));
-                    }
+        let final_segs = session.sorted_segments();
+        if !final_segs.is_empty() {
+            let final_transcript = join_segments(&final_segs);
+            let seg_count = final_segs.len();
+            match storage::update_meeting(&meeting_id, move |m| {
+                m.transcript = final_transcript;
+                m.segments = Some(final_segs);
+            }) {
+                Ok(meeting) => {
+                    log::info!("Reunião {meeting_id} atualizada ({seg_count} segmentos)");
+                    let _ = app_clone.emit("meeting-updated", serde_json::json!({
+                        "meeting_id": meeting_id,
+                        "transcript_length": meeting.transcript.len()
+                    }));
+                }
+                Err(e) => {
+                    // Reunião não foi salva no stop (sem fala) — nada a atualizar.
+                    log::debug!("Re-save de {meeting_id} ignorado: {e}");
                 }
             }
         }
 
-        log::info!("Worker de transcrição encerrado");
+        // Libera o card da reunião na UI
+        emit_draining(&app_clone, 0, 0, None);
+
+        run_auto_summary(&app_clone, &meeting_id).await;
+        // Gravação vinculada à agenda: resumo + ações viram rascunho no JGRC
+        run_calendar_draft(&app_clone, &meeting_id).await;
+        log::info!("Worker de transcrição encerrado ({meeting_id})");
     });
 
-    // Task de nível de áudio periódico
+    // Task de nível de áudio periódico (10 Hz é suficiente para os medidores)
     let app_level = app.clone();
     let cap_level = Arc::clone(&state.capture_state);
+    let session_l = Arc::clone(&session);
     tokio::spawn(async move {
-        while cap_level.is_capturing() {
+        while cap_level.is_capturing() && app_level.state::<AppState>().is_current_session(&session_l) {
             let level = *cap_level.current_level.lock();
             let mic   = *cap_level.mic_level.lock();
             let _ = app_level.emit("audio-level", level);
@@ -697,7 +688,7 @@ pub async fn start_capture(
                 );
             }
 
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     });
 
@@ -706,28 +697,28 @@ pub async fn start_capture(
     // o `recover_in_progress_meetings()` no startup promove o snapshot.
     let app_autosave = app.clone();
     let cap_autosave = Arc::clone(&state.capture_state);
+    let session_a = Arc::clone(&session);
     tokio::spawn(async move {
-        let app_state = app_autosave.state::<AppState>();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            if !cap_autosave.is_capturing() {
+            let app_state = app_autosave.state::<AppState>();
+            if !cap_autosave.is_capturing() || !app_state.is_current_session(&session_a) {
                 break;
             }
 
             // Snapshot da reunião com os dados acumulados até aqui.
             let template = app_state.current_meeting.lock().clone();
             let Some(mut snapshot) = template else {
-                // Sem reunião ativa — nada a salvar. Sai do loop.
                 break;
             };
-            let segs: Vec<storage::TranscriptSegment> = app_state.segments.lock().clone();
+            let segs = session_a.sorted_segments();
 
             // Sem nenhum segmento ainda? Pula este tick — não polui o disco.
             if segs.is_empty() {
                 continue;
             }
 
-            snapshot.transcript = segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+            snapshot.transcript = join_segments(&segs);
             snapshot.segments = Some(segs);
             snapshot.duration_secs = app_state
                 .capture_start
@@ -745,8 +736,20 @@ pub async fn start_capture(
     Ok(())
 }
 
+/// Ao sair de escopo, avisa o worker de que o stop_capture terminou
+/// (com a reunião salva ou descartada), em qualquer caminho de retorno.
+struct StopSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// Para a captura e salva a reunião. Retorna o ID da reunião.
-/// Feature 15: se auto_summary=true nas configurações, dispara geração de resumo em background.
+/// Feature 15: o auto-resumo roda no worker, depois do draining (transcrição completa).
 #[tauri::command]
 pub async fn stop_capture(
     app: AppHandle,
@@ -761,18 +764,18 @@ pub async fn stop_capture(
         .is_capturing
         .store(false, std::sync::atomic::Ordering::SeqCst);
 
-    if let Some(tx) = state.stop_tx.lock().take() {
-        let _ = tx.send(());
-    }
+    // O worker só re-salva depois que este comando termina (drop do sinal).
+    let _stop_signal = StopSignal(state.stop_tx.lock().take());
 
+    let session = state.current_session();
     let mut meeting = state
         .current_meeting
         .lock()
         .take()
         .unwrap_or_default();
 
-    let segs: Vec<storage::TranscriptSegment> = state.segments.lock().clone();
-    meeting.transcript = segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+    let segs = session.sorted_segments();
+    meeting.transcript = join_segments(&segs);
     meeting.segments = if segs.is_empty() { None } else { Some(segs) };
     meeting.ended_at = Some(chrono::Utc::now());
     meeting.duration_secs = state
@@ -794,63 +797,10 @@ pub async fn stop_capture(
     storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar reunião: {e}"))?;
     // Snapshot de autosave não é mais necessário — a versão final está salva.
     let _ = storage::delete_in_progress(&id);
-    // NÃO limpar state.segments aqui: o worker de draining (rodando em background)
-    // ainda vai inserir os chunks pendentes nesta mesma lista. Se limparmos agora,
-    // o re-save da Fase 4 do worker enxerga só os segments do drain e sobrescreve
-    // o transcript que acabamos de salvar — perdendo tudo que veio antes do stop.
-    // O próximo start_capture já faz clear, então este aqui era redundante.
     *state.capture_start.lock() = None;
 
-    // Armazena o ID da reunião para o worker re-salvar após draining
-    *state.draining_meeting_id.lock() = Some(id.clone());
-
-    // Emite evento inicial de draining para a UI saber qual reunião travar.
-    // Counts intermediários virão dos emits do worker (Fase 3).
-    let _ = app.emit("transcription-draining", serde_json::json!({
-        "pending": 1,
-        "total": 1,
-        "meeting_id": id.clone(),
-    }));
-
-    // Feature 15: auto-resumo em background
-    let settings = storage::load_settings().unwrap_or_default();
-    if settings.auto_summary && !meeting.transcript.trim().is_empty() {
-        let (api_key, endpoint_str) = summary_credentials(&settings);
-        if !api_key.is_empty() {
-            let transcript     = meeting.transcript.clone();
-            let segments       = meeting.segments.clone();
-            let model          = settings.summary_model.clone();
-            let meeting_type   = meeting.meeting_type.clone().unwrap_or_default();
-            let meeting_id     = id.clone();
-            let app_auto       = app.clone();
-            let endpoint_owned = endpoint_str.to_string();
-            let extra_context  = settings.whisper_prompt.clone();
-            let vocabulary     = settings.whisper_glossary.clone();
-
-            tokio::spawn(async move {
-                log::info!("Auto-resumo iniciado para reunião {meeting_id}");
-                let _ = app_auto.emit("auto-summary-loading", &meeting_id);
-
-                let segs_ref = segments.as_deref();
-                match ai::generate_summary(&transcript, segs_ref, &api_key, &model, &meeting_type, &endpoint_owned, &extra_context, &vocabulary, "").await {
-                    Ok(summary) => {
-                        if let Ok(mut m) = storage::load_meeting(&meeting_id) {
-                            m.summary = Some(summary.clone());
-                            let _ = storage::save_meeting(&m);
-                        }
-                        let _ = app_auto.emit(
-                            "auto-summary-done",
-                            serde_json::json!({ "meeting_id": meeting_id, "summary": summary }),
-                        );
-                    }
-                    Err(e) => {
-                        log::error!("Auto-resumo falhou: {e}");
-                        let _ = app_auto.emit("auto-summary-error", e.to_string());
-                    }
-                }
-            });
-        }
-    }
+    // Trava o card da reunião na UI até o worker terminar o draining/re-save.
+    emit_draining(&app, 1, 1, Some(id.as_str()));
 
     // Fecha a janela de conformidade do backend (evita race com close no frontend)
     if let Some(window) = app.get_webview_window("compliance") {
@@ -871,7 +821,7 @@ pub async fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureSta
         mic_level: *state.capture_state.mic_level.lock(),
         mic_muted: state.capture_state.is_mic_muted(),
         is_paused: state.capture_state.is_paused(),
-        transcript_length: state.transcript.load().len(),
+        transcript_length: state.current_session().transcript.load().len(),
         duration_secs: state
             .capture_start
             .lock()
@@ -1561,7 +1511,7 @@ pub async fn toggle_pause_capture(
 
 #[tauri::command]
 pub async fn get_current_transcript(state: State<'_, AppState>) -> Result<String, String> {
-    Ok(state.transcript.load().to_string())
+    Ok(state.current_session().transcript.load().to_string())
 }
 
 // ─── Comandos: Resumo IA ──────────────────────────────────────────────────────
@@ -1613,7 +1563,7 @@ pub async fn generate_and_save_summary(
     base_url: Option<String>,
     focus: Option<String>,
 ) -> Result<MeetingSummary, String> {
-    let mut meeting =
+    let meeting =
         storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
 
     let model = model.unwrap_or_else(|| ai::default_model().to_string());
@@ -1637,8 +1587,9 @@ pub async fn generate_and_save_summary(
     .await
     .map_err(|e| format!("Erro ao gerar resumo: {e}"))?;
 
-    meeting.summary = Some(summary.clone());
-    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar: {e}"))?;
+    let to_save = summary.clone();
+    storage::update_meeting(&meeting.id, move |m| m.summary = Some(to_save))
+        .map_err(|e| format!("Erro ao salvar: {e}"))?;
     Ok(summary)
 }
 
@@ -1652,7 +1603,7 @@ pub async fn generate_followup_email(
     model: Option<String>,
     base_url: Option<String>,
 ) -> Result<String, String> {
-    let mut meeting =
+    let meeting =
         storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
 
     let summary = meeting
@@ -1668,10 +1619,13 @@ pub async fn generate_followup_email(
         .map_err(|e| format!("Erro ao gerar e-mail: {e}"))?;
 
     // Salva o e-mail no resumo da reunião
-    if let Some(ref mut s) = meeting.summary {
-        s.followup_email = Some(email.clone());
-    }
-    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar: {e}"))?;
+    let to_save = email.clone();
+    storage::update_meeting(&meeting_id, move |m| {
+        if let Some(ref mut s) = m.summary {
+            s.followup_email = Some(to_save);
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
 
     Ok(email)
 }
@@ -1709,10 +1663,9 @@ pub async fn set_meeting_type(
     meeting_id: String,
     meeting_type: MeetingType,
 ) -> Result<(), String> {
-    let mut meeting =
-        storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
-    meeting.meeting_type = Some(meeting_type);
-    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar: {e}"))
+    storage::update_meeting(&meeting_id, move |m| m.meeting_type = Some(meeting_type))
+        .map(|_| ())
+        .map_err(|e| format!("Erro ao salvar: {e}"))
 }
 
 // ─── Renomear + editar transcrição ───────────────────────────────────────────
@@ -1725,21 +1678,18 @@ pub async fn update_meeting_meta(
     title: Option<String>,
     transcript: Option<String>,
 ) -> Result<Meeting, String> {
-    let mut meeting =
-        storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
-
-    if let Some(t) = title {
-        let trimmed = t.trim().to_string();
-        if !trimmed.is_empty() {
-            meeting.title = trimmed;
+    storage::update_meeting(&meeting_id, move |meeting| {
+        if let Some(t) = title {
+            let trimmed = t.trim().to_string();
+            if !trimmed.is_empty() {
+                meeting.title = trimmed;
+            }
         }
-    }
-    if let Some(tx) = transcript {
-        meeting.transcript = tx;
-    }
-
-    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar: {e}"))?;
-    Ok(meeting)
+        if let Some(tx) = transcript {
+            meeting.transcript = tx;
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))
 }
 
 // ─── Integração JGRC ─────────────────────────────────────────────────────────
@@ -2170,31 +2120,40 @@ pub async fn export_to_jgrc(
     };
 
     let event_url = format!("{base_url}/events/{event_id}");
-    let mut meeting_mut = meeting;
-    meeting_mut.jgrc_event_id = Some(event_id.clone());
-    meeting_mut.jgrc_event_url = Some(event_url.clone());
-    storage::save_meeting(&meeting_mut).map_err(|e| format!("Erro ao salvar: {e}"))?;
+    let (id_to_save, url_to_save) = (event_id.clone(), event_url.clone());
+    storage::update_meeting(&meeting.id, move |m| {
+        m.jgrc_event_id = Some(id_to_save);
+        m.jgrc_event_url = Some(url_to_save);
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
 
-    log::info!("Reunião '{}' exportada para JGRC (event_id={}, url={})", meeting_mut.title, event_id, event_url);
+    log::info!("Reunião '{}' exportada para JGRC (event_id={}, url={})", meeting.title, event_id, event_url);
     Ok(JgrcExportResult { event_id, event_url })
 }
 
 /// Monta o conteúdo HTML para o campo `content` do JGRC a partir dos dados da reunião.
 fn build_jgrc_content(meeting: &Meeting) -> String {
+    // Texto livre (transcrição/resumo) vira HTML no JGRC: escapa antes de montar.
+    fn html(text: &str) -> String {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\n', "<br/>")
+    }
+
     let mut parts: Vec<String> = Vec::new();
 
     if let Some(ref summary) = meeting.summary {
         parts.push(format!(
             "<p><strong>Resumo:</strong><br/>{}</p>",
-            summary.summary.replace('\n', "<br/>")
+            html(&summary.summary)
         ));
-
     }
 
     if !meeting.transcript.is_empty() {
         parts.push(format!(
             "<p><strong>Transcrição:</strong><br/>{}</p>",
-            meeting.transcript.replace('\n', "<br/>")
+            html(&meeting.transcript)
         ));
     }
 
@@ -2478,6 +2437,265 @@ pub async fn jgrc_check_session(url: String, cookie: String) -> Result<bool, Str
     Ok(status.is_success())
 }
 
+// ─── Agenda do Outlook (via JGRC) ────────────────────────────────────────────
+//
+// O JGRC lê a agenda de cada usuário (compartilhada com ri@) e guarda as reuniões
+// em calendar_meetings. O app consulta /api/my_meetings com a sessão JGRC, avisa
+// na hora da reunião (janelinha "Gravar reunião com X?") e, depois da gravação,
+// manda resumo + ações como rascunho (POST /api/calendar_meetings/:id/draft).
+
+/// Vínculo da gravação com uma reunião da agenda (vem do frontend no start_capture).
+#[derive(Debug, Deserialize, Clone)]
+pub struct CalendarLink {
+    pub id: i64,
+    pub subject: Option<String>,
+    pub client_name: Option<String>,
+}
+
+/// (url base, cookie) da sessão JGRC salva no login pela WebView.
+fn jgrc_session() -> Result<(String, String), String> {
+    let settings = storage::load_settings().map_err(|e| format!("Erro ao carregar configurações: {e}"))?;
+    let cookie = settings.jgrc_session_cookie.clone();
+    if cookie.is_empty() || cookie == "authenticated" {
+        return Err("Não conectado ao JGRC. Faça login na aba Integração JGRC.".to_string());
+    }
+    let base = if settings.jgrc_url.is_empty() { JGRC_DEFAULT_URL.to_string() } else { settings.jgrc_url.clone() };
+    Ok((base.trim_end_matches('/').to_string(), cookie))
+}
+
+fn jgrc_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none()) // redirect = sessão expirada (vai pro login)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("Erro HTTP: {e}"))
+}
+
+/// Erro amigável para respostas não-2xx do JGRC.
+fn jgrc_status_error(status: reqwest::StatusCode) -> String {
+    if status.is_redirection() || status == reqwest::StatusCode::UNAUTHORIZED {
+        "Sessão JGRC expirada. Reconecte na aba Integração JGRC.".to_string()
+    } else if status == reqwest::StatusCode::CONFLICT {
+        "Esta reunião já foi registrada no CRM.".to_string()
+    } else {
+        format!("JGRC retornou {status}")
+    }
+}
+
+/// Reuniões do usuário logado (janela -12h..+12h). `sync` relê a agenda no Outlook na hora.
+#[tauri::command]
+pub async fn jgrc_my_meetings(sync: Option<bool>) -> Result<serde_json::Value, String> {
+    let (base, cookie) = jgrc_session()?;
+    let url = format!(
+        "{base}/api/my_meetings.json{}",
+        if sync.unwrap_or(false) { "?sync=1" } else { "" }
+    );
+    let resp = jgrc_http_client()?
+        .get(&url)
+        .header("Cookie", format!("_jgrc_session={cookie}"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Erro ao consultar a agenda no JGRC: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(jgrc_status_error(status));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Resposta inválida do JGRC: {e}"))
+}
+
+/// Abre (ou atualiza) a janelinha sempre visível "Gravar reunião com X?".
+#[tauri::command]
+pub async fn open_meeting_prompt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    meeting: serde_json::Value,
+) -> Result<(), String> {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    *state.meeting_prompt.lock() = Some(meeting.clone());
+    if let Some(w) = app.get_webview_window("meeting-prompt") {
+        let _ = app.emit("meeting-prompt-updated", &meeting);
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+
+    let (width, height) = (440.0, 72.0);
+    let mut builder = WebviewWindowBuilder::new(&app, "meeting-prompt", WebviewUrl::App("index.html#meeting-prompt".into()))
+        .title("JGP Meeting")
+        .inner_size(width, height)
+        .resizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .transparent(true)
+        .skip_taskbar(true)
+        .focused(true);
+    // Canto inferior direito do monitor da janela principal
+    if let Some(main) = app.get_webview_window("main") {
+        if let Ok(Some(monitor)) = main.current_monitor() {
+            let scale = monitor.scale_factor();
+            let pos = monitor.position();
+            let size = monitor.size();
+            let x = pos.x as f64 / scale + size.width as f64 / scale - width - 24.0;
+            let y = pos.y as f64 / scale + size.height as f64 / scale - height - 72.0;
+            builder = builder.position(x, y);
+        }
+    }
+    builder.build().map_err(|e| format!("Falha ao abrir o aviso da reunião: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_meeting_prompt(state: State<'_, AppState>) -> Result<Option<serde_json::Value>, String> {
+    Ok(state.meeting_prompt.lock().clone())
+}
+
+#[tauri::command]
+pub async fn close_meeting_prompt(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("meeting-prompt") {
+        let _ = w.close();
+    }
+    Ok(())
+}
+
+/// Gera o resumo (se faltar), extrai as ações e manda o rascunho para o JGRC.
+/// Retorna a URL do formulário de evento já preenchido.
+async fn push_calendar_draft(meeting_id: &str) -> Result<String, String> {
+    let meeting = storage::load_meeting(meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
+    let calendar_id = meeting
+        .calendar_meeting_id
+        .ok_or_else(|| "Esta gravação não está vinculada a uma reunião da agenda.".to_string())?;
+    let (base, cookie) = jgrc_session()?;
+
+    let settings = storage::load_settings().unwrap_or_default();
+    let (api_key, endpoint) = summary_credentials(&settings);
+    let mut summary_text = meeting.summary.as_ref().map(|s| s.summary.clone()).unwrap_or_default();
+    let mut actions: Vec<ai::ActionItem> = Vec::new();
+
+    if !api_key.is_empty() && !meeting.transcript.trim().is_empty() {
+        if summary_text.trim().is_empty() {
+            let meeting_type = meeting.meeting_type.clone().unwrap_or_default();
+            match ai::generate_summary(
+                &meeting.transcript,
+                meeting.segments.as_deref(),
+                &api_key,
+                &settings.summary_model,
+                &meeting_type,
+                endpoint,
+                &settings.whisper_prompt,
+                &settings.whisper_glossary,
+                "",
+            )
+            .await
+            {
+                Ok(summary) => {
+                    summary_text = summary.summary.clone();
+                    if let Err(e) = storage::update_meeting(meeting_id, move |m| m.summary = Some(summary)) {
+                        log::warn!("Falha ao salvar resumo de {meeting_id}: {e}");
+                    }
+                }
+                Err(e) => log::warn!("Resumo para o rascunho falhou ({meeting_id}): {e}"),
+            }
+        }
+        match ai::extract_actions(
+            &meeting.transcript,
+            meeting.segments.as_deref(),
+            &summary_text,
+            &api_key,
+            &settings.summary_model,
+            endpoint,
+        )
+        .await
+        {
+            Ok(found) => {
+                let to_save = found.clone();
+                if let Err(e) = storage::update_meeting(meeting_id, move |m| m.actions = Some(to_save)) {
+                    log::warn!("Falha ao salvar ações de {meeting_id}: {e}");
+                }
+                actions = found;
+            }
+            Err(e) => log::warn!("Extração de ações falhou ({meeting_id}): {e}"),
+        }
+    }
+
+    let transcript: String = meeting.transcript.chars().take(200_000).collect();
+    let body = serde_json::json!({
+        "summary": summary_text,
+        "actions": actions,
+        "transcript": transcript,
+        "meeting_uuid": meeting.id,
+        "recorded_minutes": meeting.duration_secs / 60,
+    });
+
+    let resp = jgrc_http_client()?
+        .post(format!("{base}/api/calendar_meetings/{calendar_id}/draft"))
+        .header("Cookie", format!("_jgrc_session={cookie}"))
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Erro ao enviar o rascunho ao JGRC: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(jgrc_status_error(status));
+    }
+    let json: serde_json::Value = resp.json().await.unwrap_or_default();
+    let path = json["url"].as_str().unwrap_or("/calendar_meetings").to_string();
+    let url = format!("{base}{path}");
+
+    let to_save = url.clone();
+    if let Err(e) = storage::update_meeting(meeting_id, move |m| m.jgrc_draft_url = Some(to_save)) {
+        log::warn!("Falha ao salvar link do rascunho de {meeting_id}: {e}");
+    }
+    log::info!("Rascunho da reunião {meeting_id} enviado ao JGRC (calendar_meeting {calendar_id})");
+    Ok(url)
+}
+
+/// Chamado pelo worker no fim da gravação: só age se a gravação estiver vinculada.
+async fn run_calendar_draft(app: &AppHandle, meeting_id: &str) {
+    let linked = storage::load_meeting(meeting_id)
+        .map(|m| m.calendar_meeting_id.is_some())
+        .unwrap_or(false);
+    if !linked {
+        return;
+    }
+    match push_calendar_draft(meeting_id).await {
+        Ok(url) => {
+            let _ = app.emit("calendar-draft-sent", serde_json::json!({ "meeting_id": meeting_id, "url": url }));
+        }
+        Err(error) => {
+            log::warn!("Rascunho da reunião {meeting_id} não enviado: {error}");
+            let _ = app.emit("calendar-draft-error", serde_json::json!({ "meeting_id": meeting_id, "error": error }));
+        }
+    }
+}
+
+/// Gravações interrompidas recuperadas no startup (entrega uma vez e limpa).
+#[tauri::command]
+pub fn take_recovered_meetings(state: State<'_, AppState>) -> Vec<storage::RecoveredMeeting> {
+    std::mem::take(&mut *state.recovered.lock())
+}
+
+/// Reenvio manual do rascunho (botão "Tentar de novo").
+#[tauri::command]
+pub async fn send_calendar_draft(meeting_id: String) -> Result<String, String> {
+    push_calendar_draft(&meeting_id).await
+}
+
+/// Abre no navegador uma URL do JGRC (só aceita o endereço do JGRC configurado).
+#[tauri::command]
+pub async fn open_jgrc_url(url: String) -> Result<(), String> {
+    let settings = storage::load_settings().unwrap_or_default();
+    let base = if settings.jgrc_url.is_empty() { JGRC_DEFAULT_URL.to_string() } else { settings.jgrc_url.clone() };
+    if !url.starts_with(base.trim_end_matches('/')) {
+        return Err("URL fora do JGRC".to_string());
+    }
+    open::that(&url).map_err(|e| format!("Erro ao abrir o navegador: {e}"))
+}
+
 // ─── Feature 12: Detecção de apps ────────────────────────────────────────────
 
 /// Retorna a lista de apps de reunião detectados em execução no sistema.
@@ -2488,9 +2706,23 @@ pub async fn check_meeting_apps() -> Result<Vec<detection::DetectedApp>, String>
 
 // ─── Comandos: Histórico ──────────────────────────────────────────────────────
 
+/// Lista leve para o histórico (transcrição/resumo cortados, sem segments).
+/// O detalhe completo vem de `get_meeting`.
 #[tauri::command]
 pub async fn list_meetings() -> Result<Vec<Meeting>, String> {
-    storage::list_meetings().map_err(|e| format!("Erro ao listar reuniões: {e}"))
+    tauri::async_runtime::spawn_blocking(storage::list_meetings)
+        .await
+        .map_err(|e| format!("Erro ao listar reuniões: {e}"))?
+        .map_err(|e| format!("Erro ao listar reuniões: {e}"))
+}
+
+/// IDs das reuniões cujo título ou transcrição completa contém `query`.
+#[tauri::command]
+pub async fn search_meetings(query: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || storage::search_meetings(&query))
+        .await
+        .map_err(|e| format!("Erro na busca: {e}"))?
+        .map_err(|e| format!("Erro na busca: {e}"))
 }
 
 #[tauri::command]
@@ -2604,23 +2836,29 @@ pub async fn update_meeting_segment(
     timestamp_ms: u64,
     text: String,
 ) -> Result<Meeting, String> {
-    let mut meeting =
-        storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
-
-    if let Some(ref mut segs) = meeting.segments {
-        let seg = segs.iter_mut().find(|s| s.timestamp_ms == timestamp_ms)
-            .ok_or_else(|| "Segment not found".to_string())?;
-        seg.text = text.trim().to_string();
-        meeting.transcript = segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
-    } else {
-        // Reunião antiga sem segmentos — atualiza o transcript plano diretamente
-        let trimmed = text.trim().to_string();
-        if !trimmed.is_empty() {
-            meeting.transcript = trimmed;
+    let mut not_found = false;
+    let meeting = storage::update_meeting(&meeting_id, |meeting| {
+        if let Some(ref mut segs) = meeting.segments {
+            match segs.iter_mut().find(|s| s.timestamp_ms == timestamp_ms) {
+                Some(seg) => {
+                    seg.text = text.trim().to_string();
+                    meeting.transcript = join_segments(segs);
+                }
+                None => not_found = true,
+            }
+        } else {
+            // Reunião antiga sem segmentos — atualiza o transcript plano diretamente
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                meeting.transcript = trimmed;
+            }
         }
-    }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
 
-    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar: {e}"))?;
+    if not_found {
+        return Err("Segment not found".to_string());
+    }
     Ok(meeting)
 }
 
@@ -2641,10 +2879,9 @@ pub async fn update_meeting_tags(
     meeting_id: String,
     tag_ids: Vec<String>,
 ) -> Result<(), String> {
-    let mut meeting = storage::load_meeting(&meeting_id)
-        .map_err(|e| format!("Reunião não encontrada: {e}"))?;
-    meeting.tags = tag_ids;
-    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar reunião: {e}"))
+    storage::update_meeting(&meeting_id, move |m| m.tags = tag_ids)
+        .map(|_| ())
+        .map_err(|e| format!("Erro ao salvar reunião: {e}"))
 }
 
 // ─── Comandos: Janela de Conformidade ────────────────────────────────────────

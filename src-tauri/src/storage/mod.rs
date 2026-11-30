@@ -2,7 +2,9 @@
 /// Persistência local de reuniões e configurações em arquivos JSON.
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -96,6 +98,18 @@ pub struct Meeting {
     /// Tags aplicadas à reunião (lista de IDs de Tag)
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Reunião da agenda do Outlook (calendar_meetings no JGRC) vinculada a esta gravação
+    #[serde(default)]
+    pub calendar_meeting_id: Option<i64>,
+    /// Cliente identificado na reunião da agenda
+    #[serde(default)]
+    pub client_name: Option<String>,
+    /// Link do rascunho no JGRC (Reuniões do Outlook → Registrar)
+    #[serde(default)]
+    pub jgrc_draft_url: Option<String>,
+    /// Próximos passos extraídos pela IA (enviados no rascunho do JGRC)
+    #[serde(default)]
+    pub actions: Option<Vec<crate::ai::ActionItem>>,
 }
 
 impl Meeting {
@@ -113,6 +127,10 @@ impl Meeting {
             jgrc_event_id: None,
             jgrc_event_url: None,
             tags: Vec::new(),
+            calendar_meeting_id: None,
+            client_name: None,
+            jgrc_draft_url: None,
+            actions: None,
         }
     }
 }
@@ -522,13 +540,33 @@ pub fn save_tags(tags: &[Tag]) -> Result<()> {
 
 // ─── Reuniões ─────────────────────────────────────────────────────────────────
 
-pub fn save_meeting(meeting: &Meeting) -> Result<()> {
+/// Serializa todas as escritas de reunião. Sem isso, dois fluxos que fazem
+/// load → altera → save na mesma reunião (ex: re-save do draining e auto-resumo)
+/// se sobrescrevem e um deles perde o que gravou.
+static MEETING_IO: Lazy<parking_lot::Mutex<()>> = Lazy::new(|| parking_lot::Mutex::new(()));
+
+fn write_meeting_unlocked(meeting: &Meeting) -> Result<()> {
     let path = meeting_file_path(&meeting.id)?;
     let json = serde_json::to_string_pretty(meeting).context("Falha ao serializar reunião")?;
     atomic_write(&path, json.as_bytes())
         .with_context(|| format!("Falha ao gravar {}", path.display()))?;
     log::info!("Reunião {} salva em {}", meeting.id, path.display());
     Ok(())
+}
+
+pub fn save_meeting(meeting: &Meeting) -> Result<()> {
+    let _guard = MEETING_IO.lock();
+    write_meeting_unlocked(meeting)
+}
+
+/// Lê a reunião do disco, aplica `f` e grava, tudo sob o mesmo lock.
+/// Use sempre que for alterar uma reunião já salva.
+pub fn update_meeting<F: FnOnce(&mut Meeting)>(id: &str, f: F) -> Result<Meeting> {
+    let _guard = MEETING_IO.lock();
+    let mut meeting = load_meeting(id)?;
+    f(&mut meeting);
+    write_meeting_unlocked(&meeting)?;
+    Ok(meeting)
 }
 
 pub fn load_meeting(id: &str) -> Result<Meeting> {
@@ -540,30 +578,191 @@ pub fn load_meeting(id: &str) -> Result<Meeting> {
     serde_json::from_str(&json).context("Falha ao deserializar reunião")
 }
 
+// ─── Índice da lista (histórico) ──────────────────────────────────────────────
+//
+// A lista do histórico só precisa de metadados + prévia. Em vez de abrir e
+// parsear o JSON inteiro de todas as reuniões a cada abertura, guardamos uma
+// versão "leve" de cada uma em meetings_index.json, validada pelo mtime/tamanho
+// do arquivo: só reuniões novas ou alteradas são parseadas de novo.
+
+#[derive(Serialize, Deserialize, Clone)]
+struct IndexEntry {
+    mtime_us: u64,
+    size: u64,
+    item: Meeting,
+}
+
+/// Prévia da transcrição na lista (o card mostra ~20 palavras).
+const LIST_TRANSCRIPT_PREVIEW_CHARS: usize = 400;
+const LIST_SUMMARY_PREVIEW_CHARS: usize = 300;
+
+static MEETING_INDEX: Lazy<parking_lot::Mutex<Option<HashMap<String, IndexEntry>>>> =
+    Lazy::new(|| parking_lot::Mutex::new(None));
+
+/// Texto da transcrição em minúsculas para a busca, por (id, mtime).
+static SEARCH_CACHE: Lazy<parking_lot::Mutex<HashMap<String, (u64, String)>>> =
+    Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+fn index_file_path() -> Result<PathBuf> {
+    Ok(app_data_dir()?.join("meetings_index.json"))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Versão leve para a lista: sem segments, transcrição e resumo cortados.
+fn to_list_item(m: Meeting) -> Meeting {
+    Meeting {
+        transcript: truncate_chars(&m.transcript, LIST_TRANSCRIPT_PREVIEW_CHARS),
+        segments: None,
+        summary: m.summary.map(|s| MeetingSummary {
+            summary: truncate_chars(&s.summary, LIST_SUMMARY_PREVIEW_CHARS),
+            followup_email: None,
+        }),
+        ..m
+    }
+}
+
+fn file_stamp(meta: &fs::Metadata) -> (u64, u64) {
+    let mtime_us = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    (mtime_us, meta.len())
+}
+
+/// Lista as reuniões salvas em versão leve (ver `to_list_item`), mais recentes primeiro.
 pub fn list_meetings() -> Result<Vec<Meeting>> {
     let dir = app_data_dir()?.join("meetings");
     if !dir.exists() {
         return Ok(Vec::new());
     }
 
-    let mut meetings: Vec<Meeting> = fs::read_dir(&dir)
-        .context("Falha ao ler diretório de reuniões")?
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            if path.extension()?.to_str()? == "json" {
-                let json = fs::read_to_string(&path).ok()?;
-                serde_json::from_str::<Meeting>(&json).ok()
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mut guard = MEETING_INDEX.lock();
+    if guard.is_none() {
+        let loaded = index_file_path()
+            .ok()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|json| serde_json::from_str::<HashMap<String, IndexEntry>>(&json).ok())
+            .unwrap_or_default();
+        *guard = Some(loaded);
+    }
+    let index = guard.as_mut().expect("índice inicializado acima");
 
+    let mut changed = false;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for entry in fs::read_dir(&dir).context("Falha ao ler diretório de reuniões")?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else { continue };
+        let (mtime_us, size) = file_stamp(&meta);
+        seen.insert(id.clone());
+
+        let fresh = index
+            .get(&id)
+            .map(|e| e.mtime_us == mtime_us && e.size == size)
+            .unwrap_or(false);
+        if fresh {
+            continue;
+        }
+
+        let parsed = fs::read_to_string(&path)
+            .ok()
+            .and_then(|json| serde_json::from_str::<Meeting>(&json).ok());
+        match parsed {
+            Some(m) => {
+                index.insert(id, IndexEntry { mtime_us, size, item: to_list_item(m) });
+            }
+            None => {
+                index.remove(&id);
+            }
+        }
+        changed = true;
+    }
+
+    let before = index.len();
+    index.retain(|id, _| seen.contains(id));
+    if index.len() != before {
+        changed = true;
+    }
+
+    if changed {
+        match (index_file_path(), serde_json::to_string(&*index)) {
+            (Ok(p), Ok(json)) => {
+                if let Err(e) = atomic_write(&p, json.as_bytes()) {
+                    log::warn!("Falha ao gravar índice de reuniões: {e}");
+                }
+            }
+            _ => log::warn!("Falha ao serializar índice de reuniões"),
+        }
+    }
+
+    let mut meetings: Vec<Meeting> = index.values().map(|e| e.item.clone()).collect();
     meetings.sort_by(|a, b| b.started_at.cmp(&a.started_at));
     Ok(meetings)
 }
 
+/// Busca `query` (case-insensitive) no título e na transcrição completa.
+/// Retorna os IDs que batem. A transcrição em minúsculas fica em cache por mtime.
+pub fn search_meetings(query: &str) -> Result<Vec<String>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = app_data_dir()?.join("meetings");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut cache = SEARCH_CACHE.lock();
+    let mut hits = Vec::new();
+    for entry in fs::read_dir(&dir).context("Falha ao ler diretório de reuniões")?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else { continue };
+        let (mtime_us, _) = file_stamp(&meta);
+
+        let cached = cache.get(&id).filter(|(m, _)| *m == mtime_us).map(|(_, t)| t.clone());
+        let text = match cached {
+            Some(t) => t,
+            None => {
+                let Some(m) = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|json| serde_json::from_str::<Meeting>(&json).ok())
+                else {
+                    continue;
+                };
+                let t = format!("{}\n{}", m.title, m.transcript).to_lowercase();
+                cache.insert(id.clone(), (mtime_us, t.clone()));
+                t
+            }
+        };
+        if text.contains(&q) {
+            hits.push(id);
+        }
+    }
+    Ok(hits)
+}
+
 pub fn delete_meeting(id: &str) -> Result<()> {
+    let _guard = MEETING_IO.lock();
     let path = meeting_file_path(id)?;
     if path.exists() {
         fs::remove_file(&path).context(format!("Falha ao remover {}", path.display()))?;
@@ -607,6 +806,10 @@ pub struct RecoveredMeeting {
     pub title: String,
     pub duration_secs: u64,
     pub transcript_chars: usize,
+    pub started_at: DateTime<Utc>,
+    /// Gravação vinculada à agenda: a UI oferece enviar o rascunho ao JGRC
+    pub calendar_meeting_id: Option<i64>,
+    pub client_name: Option<String>,
 }
 
 /// Escaneia `meetings/in_progress/` e recupera reuniões que ficaram pendentes.
@@ -686,6 +889,9 @@ pub fn recover_in_progress_meetings() -> Result<Vec<RecoveredMeeting>> {
                     title: meeting.title.clone(),
                     duration_secs: meeting.duration_secs,
                     transcript_chars: meeting.transcript.len(),
+                    started_at: meeting.started_at,
+                    calendar_meeting_id: meeting.calendar_meeting_id,
+                    client_name: meeting.client_name.clone(),
                 });
             }
             Err(e) => {

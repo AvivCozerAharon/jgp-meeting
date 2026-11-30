@@ -43,6 +43,36 @@ pub fn open_file(path: &str) -> Result<()> {
 
 // ─── Formatadores ─────────────────────────────────────────────────────────────
 
+/// Data de início no fuso local (started_at é gravado em UTC).
+fn local_started(meeting: &Meeting) -> String {
+    meeting
+        .started_at
+        .with_timezone(&chrono::Local)
+        .format("%d/%m/%Y às %H:%M")
+        .to_string()
+}
+
+/// Transcrição por trechos: `[mm:ss] Você/Reunião: texto`, juntando falas seguidas
+/// da mesma fonte. Reuniões antigas (sem segments) caem no texto corrido.
+fn transcript_blocks(meeting: &Meeting) -> Option<Vec<(String, &'static str, String)>> {
+    let segs = meeting.segments.as_ref().filter(|s| !s.is_empty())?;
+    let mut blocks: Vec<(String, &'static str, String)> = Vec::new();
+    for seg in segs {
+        let who = if seg.source == "mic" { "Você" } else { "Reunião" };
+        match blocks.last_mut() {
+            Some((_, last_who, text)) if *last_who == who => {
+                text.push(' ');
+                text.push_str(seg.text.trim());
+            }
+            _ => {
+                let secs = seg.timestamp_ms / 1000;
+                blocks.push((format!("{:02}:{:02}", secs / 60, secs % 60), who, seg.text.trim().to_string()));
+            }
+        }
+    }
+    Some(blocks)
+}
+
 fn format_txt(meeting: &Meeting) -> String {
     let mut out = String::new();
     let sep = "=".repeat(60);
@@ -55,8 +85,10 @@ fn format_txt(meeting: &Meeting) -> String {
         out.push_str(&format!("Tipo: {} {}\n", mt.icon(), mt.label()));
     }
 
-    let started = meeting.started_at.format("%d/%m/%Y às %H:%M").to_string();
-    out.push_str(&format!("Data: {}\n", started));
+    out.push_str(&format!("Data: {}\n", local_started(meeting)));
+    if let Some(client) = meeting.client_name.as_deref().filter(|c| !c.is_empty()) {
+        out.push_str(&format!("Cliente: {}\n", client));
+    }
 
     if meeting.duration_secs > 0 {
         let mins = meeting.duration_secs / 60;
@@ -69,7 +101,11 @@ fn format_txt(meeting: &Meeting) -> String {
     out.push_str("TRANSCRIÇÃO\n");
     out.push_str(&format!("{}\n\n", "-".repeat(60)));
 
-    if meeting.transcript.is_empty() {
+    if let Some(blocks) = transcript_blocks(meeting) {
+        for (time, who, text) in blocks {
+            out.push_str(&format!("[{time}] {who}: {text}\n\n"));
+        }
+    } else if meeting.transcript.is_empty() {
         out.push_str("(sem transcrição)\n");
     } else {
         out.push_str(&meeting.transcript);
@@ -97,8 +133,10 @@ fn format_md(meeting: &Meeting) -> String {
     if let Some(mt) = &meeting.meeting_type {
         out.push_str(&format!("- **Tipo:** {} {}\n", mt.icon(), mt.label()));
     }
-    let started = meeting.started_at.format("%d/%m/%Y às %H:%M").to_string();
-    out.push_str(&format!("- **Data:** {}\n", started));
+    out.push_str(&format!("- **Data:** {}\n", local_started(meeting)));
+    if let Some(client) = meeting.client_name.as_deref().filter(|c| !c.is_empty()) {
+        out.push_str(&format!("- **Cliente:** {}\n", client));
+    }
     if meeting.duration_secs > 0 {
         let mins = meeting.duration_secs / 60;
         let secs = meeting.duration_secs % 60;
@@ -108,7 +146,11 @@ fn format_md(meeting: &Meeting) -> String {
 
     // Transcrição
     out.push_str("## 🎙️ Transcrição\n\n");
-    if meeting.transcript.is_empty() {
+    if let Some(blocks) = transcript_blocks(meeting) {
+        for (time, who, text) in blocks {
+            out.push_str(&format!("**[{time}] {who}:** {text}\n\n"));
+        }
+    } else if meeting.transcript.is_empty() {
         out.push_str("*(sem transcrição)*\n\n");
     } else {
         out.push_str(&meeting.transcript);

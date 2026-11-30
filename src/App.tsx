@@ -5,11 +5,13 @@ import { HistoryPage } from "@/pages/HistoryPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { SetupWizard } from "@/components/SetupWizard";
 import { UpdateBanner } from "@/components/UpdateBanner";
+import { RecoveryBanner } from "@/components/RecoveryBanner";
 import type { AppPage } from "@/types";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { useDraining } from "@/hooks/useDraining";
 import { ThemeContext, useThemeProvider } from "@/hooks/useTheme";
 import { getSettings } from "@/services/storageService";
+import { useCalendarMeetings } from "@/hooks/useCalendarMeetings";
 
 interface UpdateInfo {
   version: string;
@@ -26,6 +28,8 @@ function App() {
   const [installing, setInstalling] = useState(false);
   const [installProgress, setInstallProgress] = useState<number | null>(null);
   const [updateHandle, setUpdateHandle] = useState<Update | null>(null);
+  // Agenda do Outlook (via JGRC): avisa na hora da reunião e alimenta "Agenda de hoje"
+  const calendar = useCalendarMeetings(isRecording);
 
   useEffect(() => {
     getSettings()
@@ -82,6 +86,13 @@ function App() {
     setCurrentPage(page);
   }, []);
 
+  // "Abrir no histórico" (tela inicial / Finalizando) → Histórico com a reunião selecionada
+  const [historyFocus, setHistoryFocus] = useState<string | null>(null);
+  const handleOpenMeeting = useCallback((meetingId: string) => {
+    setHistoryFocus(meetingId);
+    setCurrentPage("history");
+  }, []);
+
   const handleMeetingSaved = useCallback((meetingId: string) => {
     console.log("Reunião salva:", meetingId);
   }, []);
@@ -89,7 +100,7 @@ function App() {
   return (
     <ThemeContext.Provider value={themeValue}>
       {showWizard && <SetupWizard onComplete={() => setShowWizard(false)} />}
-      <div className="flex h-screen w-screen overflow-hidden bg-surface-50 dark:bg-[#0c0f17]">
+      <div className="flex h-screen w-screen overflow-hidden bg-surface-50 dark:bg-surface-950">
         <Navigation
           currentPage={currentPage}
           onNavigate={handleNavigate}
@@ -112,6 +123,8 @@ function App() {
             />
           )}
 
+          <RecoveryBanner onOpenMeeting={handleOpenMeeting} />
+
           <div
             className="flex-1 flex flex-col overflow-hidden"
             style={{ display: currentPage === "main" ? "flex" : "none" }}
@@ -119,10 +132,12 @@ function App() {
             <MainPage
               onMeetingSaved={handleMeetingSaved}
               onRecordingChange={setIsRecording}
+              calendar={calendar}
+              onOpenMeeting={handleOpenMeeting}
             />
           </div>
 
-          {currentPage === "history" && <HistoryPage />}
+          {currentPage === "history" && <HistoryPage focusMeetingId={historyFocus} />}
           {currentPage === "settings" && <SettingsPage />}
         </main>
       </div>

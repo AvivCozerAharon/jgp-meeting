@@ -50,6 +50,7 @@ fn main() {
             commands::check_meeting_apps,
             // Histórico
             commands::list_meetings,
+            commands::search_meetings,
             commands::get_meeting,
             commands::delete_meeting,
             // Configurações
@@ -73,6 +74,14 @@ fn main() {
             commands::jgrc_open_login,
             commands::jgrc_check_session,
             commands::jgrc_get_export_data,
+            // Agenda do Outlook (via JGRC)
+            commands::jgrc_my_meetings,
+            commands::open_meeting_prompt,
+            commands::get_meeting_prompt,
+            commands::close_meeting_prompt,
+            commands::send_calendar_draft,
+            commands::take_recovered_meetings,
+            commands::open_jgrc_url,
             // Tags
             commands::get_tags,
             commands::save_tags,
@@ -104,11 +113,12 @@ fn main() {
 
             // Recupera reuniões que ficaram em andamento (crash, queda de luz, kill).
             // Snapshots autosaved em meetings/in_progress/ são promovidos para
-            // meetings/ e a UI é notificada via evento "meetings-recovered".
+            // meetings/ e ficam no AppState até a UI buscar (take_recovered_meetings).
             match storage::recover_in_progress_meetings() {
                 Ok(recovered) if !recovered.is_empty() => {
                     log::info!("{} reunião(ões) recuperada(s) do autosave", recovered.len());
                     let _ = app.emit("meetings-recovered", &recovered);
+                    *app.state::<AppState>().recovered.lock() = recovered;
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("Falha na recuperação de reuniões em andamento: {e}"),

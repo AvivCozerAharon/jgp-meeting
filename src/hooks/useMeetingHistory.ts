@@ -4,7 +4,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { listMeetings, deleteMeeting, getMeeting } from "@/services/storageService";
+import { listMeetings, deleteMeeting, getMeeting, searchMeetings } from "@/services/storageService";
 import { generateAndSaveSummary } from "@/services/aiSummaryService";
 import { getSettings } from "@/services/storageService";
 import type { Meeting, AppSettings } from "@/types";
@@ -73,7 +73,27 @@ export function useMeetingHistory(): [MeetingHistoryState, MeetingHistoryActions
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Feature 16: filtra reuniões com base no texto de busca
+  // Feature 16: a busca na transcrição completa roda no backend (a lista só tem
+  // a prévia). Debounce para não disparar uma busca por tecla.
+  const [matchedIds, setMatchedIds] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setMatchedIds(new Set());
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      searchMeetings(q)
+        .then((ids) => { if (!cancelled) setMatchedIds(new Set(ids)); })
+        .catch(console.error);
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchQuery]);
+
   const meetings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return allMeetings;
@@ -83,11 +103,11 @@ export function useMeetingHistory(): [MeetingHistoryState, MeetingHistoryActions
         : "";
       return (
         m.title.toLowerCase().includes(q) ||
-        m.transcript.toLowerCase().includes(q) ||
-        typeLabel.includes(q)
+        typeLabel.includes(q) ||
+        matchedIds.has(m.id)
       );
     });
-  }, [allMeetings, searchQuery]);
+  }, [allMeetings, searchQuery, matchedIds]);
 
   const refresh = useCallback(async () => {
     setIsLoading(true);
