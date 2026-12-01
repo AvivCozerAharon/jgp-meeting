@@ -7,7 +7,8 @@ import { SetupWizard } from "@/components/SetupWizard";
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { RecoveryBanner } from "@/components/RecoveryBanner";
 import type { AppPage } from "@/types";
-import type { Update } from "@tauri-apps/plugin-updater";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useDraining } from "@/hooks/useDraining";
 import { ThemeContext, useThemeProvider } from "@/hooks/useTheme";
 import { getSettings } from "@/services/storageService";
@@ -26,8 +27,6 @@ function App() {
   const [showWizard, setShowWizard] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [installing, setInstalling] = useState(false);
-  const [installProgress, setInstallProgress] = useState<number | null>(null);
-  const [updateHandle, setUpdateHandle] = useState<Update | null>(null);
   // Agenda do Outlook (via JGRC): avisa na hora da reunião e alimenta "Agenda de hoje"
   const calendar = useCalendarMeetings(isRecording);
 
@@ -37,46 +36,29 @@ function App() {
       .catch(() => {});
   }, []);
 
+  // Atualização: o backend procura, baixa em segundo plano e avisa quando está pronta
+  // (logo depois de abrir ele já instala sozinho — ver src-tauri/src/updater.rs).
   useEffect(() => {
     let cancelled = false;
-    const checkUpdate = async () => {
-      try {
-        const { check } = await import("@tauri-apps/plugin-updater");
-        const update = await check();
-        if (!cancelled && update?.available) {
-          setUpdateInfo({ version: update.version, notes: update.body ?? "" });
-          setUpdateHandle(update);
-        }
-      } catch {
-        // Silent fail — no internet or update server unavailable
-      }
-    };
-    checkUpdate();
-    return () => { cancelled = true; };
+    let unlisten: (() => void) | null = null;
+    invoke<UpdateInfo | null>("get_pending_update")
+      .then((u) => { if (!cancelled && u) setUpdateInfo(u); })
+      .catch(() => {});
+    listen<UpdateInfo>("update-ready", (e) => setUpdateInfo(e.payload))
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
   }, []);
 
   const handleInstall = useCallback(async () => {
-    if (!updateHandle) return;
     setInstalling(true);
-    setInstallProgress(0);
     try {
-      let downloaded = 0;
-      let total = 0;
-      await updateHandle.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          total = event.data.contentLength ?? 0;
-        } else if (event.event === "Progress") {
-          downloaded += event.data.chunkLength ?? 0;
-          if (total > 0) setInstallProgress(Math.round((downloaded / total) * 100));
-        }
-      });
-      const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
-    } catch {
+      await invoke("install_update_now"); // o instalador fecha e reabre o app
+    } catch (err) {
       setInstalling(false);
-      setInstallProgress(null);
+      alert(String(err));
     }
-  }, [updateHandle]);
+  }, []);
 
   const handleDismissUpdate = useCallback(() => {
     setUpdateInfo(null);
@@ -119,7 +101,7 @@ function App() {
               onInstall={handleInstall}
               onDismiss={handleDismissUpdate}
               installing={installing}
-              progress={installProgress}
+              progress={null}
             />
           )}
 

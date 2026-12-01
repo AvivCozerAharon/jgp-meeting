@@ -191,6 +191,24 @@ pub struct AppState {
     /// Gravações interrompidas recuperadas no startup, até a UI buscar
     /// (o evento emitido no setup chega antes do frontend ouvir).
     pub recovered: Mutex<Vec<storage::RecoveredMeeting>>,
+    /// Workers de gravação ainda rodando (draining, resumo, rascunho) — o updater espera zerar
+    pub workers_running: std::sync::atomic::AtomicUsize,
+}
+
+/// Mantém `workers_running` certo em qualquer saída do worker (inclusive panic).
+struct WorkerGuard(AppHandle);
+
+impl WorkerGuard {
+    fn new(app: &AppHandle) -> Self {
+        app.state::<AppState>().workers_running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(app.clone())
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.state::<AppState>().workers_running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl AppState {
@@ -204,6 +222,7 @@ impl AppState {
             calibration: Mutex::new(CalibrationMetrics::default()),
             meeting_prompt: Mutex::new(None),
             recovered: Mutex::new(Vec::new()),
+            workers_running: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -577,6 +596,7 @@ pub async fn start_capture(
     let language     = settings.transcription_language.clone();
     let app_clone    = app.clone();
     let session_w    = Arc::clone(&session);
+    let worker_guard = WorkerGuard::new(&app);
 
     // Worker de transcrição.
     //
@@ -588,6 +608,7 @@ pub async fn start_capture(
     //   3. Espera o stop_capture terminar de salvar a reunião, re-salva com a
     //      transcrição completa e só então dispara o auto-resumo.
     tokio::spawn(async move {
+        let _worker_guard = worker_guard;
         let session = session_w;
         let meeting_id = session.meeting_id.clone();
         log::info!("Worker de transcrição iniciado (provider={}, reunião={})", provider_str, meeting_id);

@@ -10,6 +10,7 @@ mod export;
 mod http_client;
 mod storage;
 mod transcription;
+mod updater;
 
 use commands::AppState;
 use tauri::{Emitter, Manager};
@@ -29,6 +30,7 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new())
+        .manage(updater::PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
             // Captura de áudio
             commands::start_capture,
@@ -81,6 +83,8 @@ fn main() {
             commands::close_meeting_prompt,
             commands::send_calendar_draft,
             commands::take_recovered_meetings,
+            updater::get_pending_update,
+            updater::install_update_now,
             commands::open_jgrc_url,
             // Tags
             commands::get_tags,
@@ -124,6 +128,9 @@ fn main() {
                 Err(e) => log::warn!("Falha na recuperação de reuniões em andamento: {e}"),
             }
 
+            // Atualização automática em segundo plano (ver updater.rs)
+            updater::spawn(app.handle().clone());
+
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -161,6 +168,10 @@ fn setup_tray(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = app.emit("toggle-recording", ());
             }
             "quit" => {
+                // Atualização baixada e nada em andamento: o instalador fecha e reabre o app
+                if !updater::app_busy(app) && updater::install_pending(app) {
+                    return;
+                }
                 app.exit(0);
             }
             _ => {}

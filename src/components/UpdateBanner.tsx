@@ -36,10 +36,10 @@ export function UpdateBanner({
           <Bell className="w-4 h-4 text-primary-500 dark:text-primary-400 mt-0.5 flex-shrink-0" />
           <div className="min-w-0">
             <p className="text-sm font-semibold text-primary-800 dark:text-primary-200">
-              Nova versão disponível: v{version}
+              Versão v{version} baixada e pronta
             </p>
             <p className="text-xs text-primary-600 dark:text-primary-400 mt-0.5">
-              É sempre importante manter o app atualizado para receber melhorias e correções.
+              Instala ao reiniciar (uns 10 segundos) ou quando você sair pelo ícone da bandeja.
             </p>
 
             {noteLines.length > 0 && (
@@ -88,7 +88,7 @@ export function UpdateBanner({
             )}
           >
             <Download className="w-3.5 h-3.5" />
-            {installing ? "Instalando..." : "Instalar e Reiniciar"}
+            {installing ? "Reiniciando..." : "Reiniciar agora"}
           </button>
 
           {!installing && (
