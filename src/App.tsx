@@ -2,13 +2,14 @@ import { useState, useCallback, useEffect } from "react";
 import { Navigation } from "@/components/Navigation";
 import { MainPage } from "@/pages/MainPage";
 import { HistoryPage } from "@/pages/HistoryPage";
+import { CalendarPage } from "@/pages/CalendarPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { SetupWizard } from "@/components/SetupWizard";
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { RecoveryBanner } from "@/components/RecoveryBanner";
-import type { AppPage } from "@/types";
+import type { AppPage, CalendarLink } from "@/types";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { useDraining } from "@/hooks/useDraining";
 import { ThemeContext, useThemeProvider } from "@/hooks/useTheme";
 import { getSettings } from "@/services/storageService";
@@ -75,6 +76,12 @@ function App() {
     setCurrentPage("history");
   }, []);
 
+  // "Gravar agora" na Agenda: volta para Gravar e inicia já vinculado (mesmo caminho do aviso)
+  const handleRecordLink = useCallback((link: CalendarLink) => {
+    setCurrentPage("main");
+    emit("start-linked-recording", link).catch(console.error);
+  }, []);
+
   const handleMeetingSaved = useCallback((meetingId: string) => {
     console.log("Reunião salva:", meetingId);
   }, []);
@@ -116,8 +123,13 @@ function App() {
               onRecordingChange={setIsRecording}
               calendar={calendar}
               onOpenMeeting={handleOpenMeeting}
+              onOpenCalendar={() => setCurrentPage("calendar")}
             />
           </div>
+
+          {currentPage === "calendar" && (
+            <CalendarPage isRecording={isRecording} onRecord={handleRecordLink} onOpenMeeting={handleOpenMeeting} />
+          )}
 
           {currentPage === "history" && <HistoryPage focusMeetingId={historyFocus} />}
           {currentPage === "settings" && <SettingsPage />}

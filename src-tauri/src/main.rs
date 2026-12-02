@@ -7,6 +7,7 @@ mod commands;
 mod crypto;
 mod detection;
 mod export;
+mod final_pass;
 mod http_client;
 mod storage;
 mod transcription;
@@ -83,6 +84,19 @@ fn main() {
             commands::close_meeting_prompt,
             commands::send_calendar_draft,
             commands::take_recovered_meetings,
+            commands::link_calendar_meeting,
+            commands::open_meeting_join_url,
+            commands::mark_highlight,
+            commands::add_attachment,
+            commands::get_attachment,
+            commands::delete_attachment,
+            commands::set_meeting_template,
+            commands::identify_meeting_speakers,
+            commands::retry_final_pass,
+            commands::generate_meeting_chapters,
+            commands::translate_meeting_summary,
+            commands::translate_to_english,
+            commands::has_final_pass_audio,
             updater::get_pending_update,
             updater::install_update_now,
             commands::open_jgrc_url,
@@ -253,6 +267,24 @@ fn setup_global_shortcut(app: &mut tauri::App) {
             log::warn!("Falha ao registrar atalho pause '{pause_hotkey}': {e}");
         } else {
             log::info!("Atalho pause '{pause_hotkey}' registrado");
+        }
+    }
+
+    // Atalho de marcar momento importante
+    let highlight_hotkey = settings.highlight_hotkey.clone();
+    if !highlight_hotkey.is_empty() {
+        let app_handle = app.handle().clone();
+        if let Err(e) = app.global_shortcut().on_shortcut(
+            highlight_hotkey.as_str(),
+            move |_app, _s, event| {
+                if event.state() == ShortcutState::Pressed {
+                    let _ = commands::do_mark_highlight(&app_handle);
+                }
+            },
+        ) {
+            log::warn!("Falha ao registrar atalho de marcar momento '{highlight_hotkey}': {e}");
+        } else {
+            log::info!("Atalho de marcar momento '{highlight_hotkey}' registrado");
         }
     }
 }

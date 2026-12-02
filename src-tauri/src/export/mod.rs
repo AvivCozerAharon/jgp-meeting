@@ -52,13 +52,17 @@ fn local_started(meeting: &Meeting) -> String {
         .to_string()
 }
 
-/// Transcrição por trechos: `[mm:ss] Você/Reunião: texto`, juntando falas seguidas
-/// da mesma fonte. Reuniões antigas (sem segments) caem no texto corrido.
-fn transcript_blocks(meeting: &Meeting) -> Option<Vec<(String, &'static str, String)>> {
+/// Transcrição por trechos: `[mm:ss] Quem: texto` (Você, o nome identificado ou Reunião),
+/// juntando falas seguidas da mesma pessoa. Reuniões antigas (sem segments) caem no texto corrido.
+fn transcript_blocks(meeting: &Meeting) -> Option<Vec<(String, String, String)>> {
     let segs = meeting.segments.as_ref().filter(|s| !s.is_empty())?;
-    let mut blocks: Vec<(String, &'static str, String)> = Vec::new();
+    let mut blocks: Vec<(String, String, String)> = Vec::new();
     for seg in segs {
-        let who = if seg.source == "mic" { "Você" } else { "Reunião" };
+        let who = if seg.source == "mic" {
+            "Você".to_string()
+        } else {
+            seg.speaker.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Reunião".to_string())
+        };
         match blocks.last_mut() {
             Some((_, last_who, text)) if *last_who == who => {
                 text.push(' ');

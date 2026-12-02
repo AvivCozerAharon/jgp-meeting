@@ -7,8 +7,14 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import clsx from "clsx";
 import {
   Clock, RefreshCw, Calendar, AlertCircle, X, Mail, LayoutList, Search, MessageCircle,
-  Pencil, Check, Upload, ExternalLink, ListChecks, FileText, Trash2, Building2,
+  Pencil, Check, Upload, ExternalLink, ListChecks, FileText, Trash2, Building2, CalendarDays, Link2, Send,
+  Sparkles, Bookmark, Users,
 } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { LinkMeetingModal } from "@/components/LinkMeetingModal";
+import { PhotoStrip } from "@/components/PhotoStrip";
+import { MeetingTimeline } from "@/components/MeetingTimeline";
+import { fmtOffset, identifySpeakers, setMeetingTemplate } from "@/services/meetingExtrasService";
 import { useMeetingHistory } from "@/hooks/useMeetingHistory";
 import { useDraining } from "@/hooks/useDraining";
 import { SummaryPanel } from "@/components/SummaryPanel";
@@ -21,7 +27,7 @@ import { TagPicker } from "@/components/TagPicker";
 import { TranscriptionPanel } from "@/components/TranscriptionPanel";
 import { MeetingStatusTag } from "@/pages/MainPage";
 import { getSettings, getTags, formatMeetingDate, formatMeetingDuration } from "@/services/storageService";
-import { openJgrcUrl } from "@/services/calendarService";
+import { linkCalendarMeeting, openJgrcUrl, resendCalendarDraft } from "@/services/calendarService";
 import type { Meeting, AppSettings, Tag } from "@/types";
 import { MEETING_TYPE_LABELS } from "@/types";
 
@@ -227,6 +233,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
               onClearError={actions.clearError}
               onUpdateMeta={actions.updateMeta}
               onDelete={async (id) => { await actions.remove(id); autoSelected.current = false; }}
+              onReload={() => { actions.selectMeeting(selectedMeeting.id); actions.refresh(); }}
               onTagsChange={() => actions.refresh()}
               onTagsUpdated={(updated) => setAllTags(updated)}
             />
@@ -259,14 +266,134 @@ interface MeetingDetailViewProps {
   onClearError: () => void;
   onUpdateMeta: (id: string, title?: string, transcript?: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  /** Recarrega a reunião (depois de vincular/desvincular da agenda) */
+  onReload: () => void;
   onTagsChange: (meetingId: string, newTagIds: string[]) => void;
   onTagsUpdated: (tags: Tag[]) => void;
 }
 
 const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
   meeting, allTags, onGenerateSummary, isGeneratingSummary, error, onClearError,
-  onUpdateMeta, onDelete, onTagsChange, onTagsUpdated,
+  onUpdateMeta, onDelete, onReload, onTagsChange, onTagsUpdated,
 }) => {
+  // Linha do tempo → vai para a aba Transcrição e rola até a fala daquele instante
+  const seekTo = (ms: number) => {
+    setTab("transcript");
+    setTimeout(() => {
+      const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-ts]"));
+      const target = rows.filter((r) => Number(r.dataset.ts) <= ms + 1500).pop() ?? rows[0];
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.add("ring-2", "ring-primary-500");
+      setTimeout(() => target.classList.remove("ring-2", "ring-primary-500"), 2000);
+    }, 120);
+  };
+
+  // Versão em inglês do resumo e do e-mail
+  const [summaryLang, setSummaryLang] = useState<"pt" | "en">("pt");
+  const [translating, setTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [emailEn, setEmailEn] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const translateSummary = async () => {
+    setTranslating(true);
+    setTranslateError(null);
+    try {
+      await invoke<string>("translate_meeting_summary", { meetingId: meeting.id });
+      onReload();
+    } catch (e) {
+      setTranslateError(String(e));
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const translateEmail = async (text: string) => {
+    setTranslating(true);
+    setTranslateError(null);
+    try {
+      setEmailEn(await invoke<string>("translate_to_english", { text }));
+    } catch (e) {
+      setTranslateError(String(e));
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const copy = (key: string, text: string) => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied(null), 1500);
+    }).catch(console.error);
+  };
+
+  const [speakersBusy, setSpeakersBusy] = useState(false);
+  const [speakersMsg, setSpeakersMsg] = useState<string | null>(null);
+
+  const runIdentifySpeakers = async () => {
+    setSpeakersBusy(true);
+    setSpeakersMsg(null);
+    try {
+      const n = await identifySpeakers(meeting.id);
+      setSpeakersMsg(n > 0 ? `${n} trechos com nome. Gere o resumo de novo para usar os nomes.` : "Não foi possível separar as falas.");
+      onReload();
+    } catch (e) {
+      setSpeakersMsg(String(e));
+    } finally {
+      setSpeakersBusy(false);
+    }
+  };
+
+  // Áudio guardado porque a transcrição final falhou → dá para tentar de novo
+  const [finalAudio, setFinalAudio] = useState(false);
+  useEffect(() => {
+    invoke<boolean>("has_final_pass_audio", { meetingId: meeting.id }).then(setFinalAudio).catch(() => setFinalAudio(false));
+  }, [meeting.id, meeting.final_pass]);
+
+  const runRetryFinalPass = async () => {
+    setSpeakersBusy(true);
+    setSpeakersMsg(null);
+    try {
+      const n = await invoke<number>("retry_final_pass", { meetingId: meeting.id });
+      setSpeakersMsg(`${n} falas na transcrição final. Gere o resumo de novo para usar.`);
+      onReload();
+    } catch (e) {
+      setSpeakersMsg(String(e));
+    } finally {
+      setSpeakersBusy(false);
+    }
+  };
+
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkNotice, setLinkNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const unlink = async () => {
+    setLinkBusy(true);
+    try {
+      await linkCalendarMeeting(meeting.id, null);
+      setLinkNotice(null);
+      onReload();
+    } catch (e) {
+      setLinkNotice({ ok: false, text: String(e) });
+    } finally {
+      setLinkBusy(false);
+    }
+  };
+
+  const sendDraft = async () => {
+    setLinkBusy(true);
+    try {
+      await resendCalendarDraft(meeting.id);
+      setLinkNotice({ ok: true, text: "Rascunho enviado ao JGRC." });
+      onReload();
+    } catch (e) {
+      setLinkNotice({ ok: false, text: `Rascunho não enviado: ${e}` });
+    } finally {
+      setLinkBusy(false);
+    }
+  };
   const [tab, setTab] = useState<DetailTab>(meeting.summary ? "summary" : "transcript");
   const [settings, setSettings] = useState<Partial<AppSettings>>({});
   const [email, setEmail] = useState<string | null>(meeting.summary?.followup_email ?? null);
@@ -375,6 +502,8 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
           {meeting.client_name && <span className="flex items-center gap-1"><Building2 className="w-3 h-3" />{meeting.client_name}</span>}
         </div>
 
+        <MeetingTimeline meeting={meeting} onSeek={seekTo} onChaptersGenerated={onReload} />
+
         <div className="flex gap-1 mt-4 border-b border-surface-200 dark:border-surface-800">
           {tabs.map((t) => (
             <button
@@ -405,7 +534,55 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
       <div className="flex-1 min-h-0 flex gap-5 p-6">
         {/* Conteúdo da aba */}
         <div className="flex-1 min-w-0 flex flex-col min-h-0">
-          {tab === "summary" && (
+          {tab === "summary" && (settings.summary_templates ?? []).length > 0 && (
+            <div className="flex items-center gap-2 mb-3 text-xs text-surface-500">
+              <Sparkles className="w-3.5 h-3.5" /> Modelo do resumo:
+              <select
+                className="input-base !w-auto !py-1 !text-xs"
+                value={meeting.template_id ?? ""}
+                onChange={(e) => setMeetingTemplate(meeting.id, e.target.value || null).then(onReload).catch(console.error)}
+              >
+                <option value="">Tipo da reunião{meeting.meeting_type ? ` (${MEETING_TYPE_LABELS[meeting.meeting_type]})` : ""}</option>
+                {(settings.summary_templates ?? []).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select>
+              <span className="text-surface-400">vale para o próximo “Gerar resumo”.</span>
+            </div>
+          )}
+          {tab === "summary" && meeting.summary?.summary && (
+            <div className="flex items-center gap-1 mb-3">
+              {(["pt", "en"] as const).map((l) => (
+                <button key={l} className={clsx("chip", summaryLang === l && "chip-on")} onClick={() => setSummaryLang(l)}>
+                  {l === "pt" ? "Português" : "English"}
+                </button>
+              ))}
+              {translateError && <span className="text-xs text-red-500 ml-2">{translateError}</span>}
+            </div>
+          )}
+          {tab === "summary" && summaryLang === "en" && meeting.summary?.summary && (
+            <div className="card p-5 flex-1 min-h-0 overflow-y-auto flex flex-col gap-3">
+              {meeting.summary.summary_en ? (
+                <>
+                  <p className="text-sm leading-relaxed whitespace-pre-wrap select-text text-surface-800 dark:text-surface-200">{meeting.summary.summary_en}</p>
+                  <div className="flex gap-2">
+                    <button className="btn btn-sm" onClick={() => copy("sum", meeting.summary!.summary_en!)}>
+                      {copied === "sum" ? <Check className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />} {copied === "sum" ? "Copiado" : "Copiar"}
+                    </button>
+                    <button className="btn btn-sm btn-ghost" disabled={translating} onClick={translateSummary}>
+                      {translating ? "Traduzindo…" : "Traduzir de novo"}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col items-start gap-2">
+                  <p className="text-sm text-surface-500">Versão em inglês do resumo, para cliente ou investidor estrangeiro.</p>
+                  <button className="btn btn-sm btn-accent" disabled={translating} onClick={translateSummary}>
+                    <Sparkles className="w-3.5 h-3.5" /> {translating ? "Traduzindo…" : "Gerar versão em inglês"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {tab === "summary" && (summaryLang === "pt" || !meeting.summary?.summary) && (
             <SummaryPanel
               summary={meeting.summary}
               status={summaryStatus}
@@ -440,6 +617,36 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
           )}
 
           {tab === "transcript" && (
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              {(meeting.highlights ?? []).length > 0 && (
+                <span className="flex flex-wrap items-center gap-1.5 text-xs text-surface-500">
+                  <Bookmark className="w-3.5 h-3.5" /> Momentos marcados:
+                  {meeting.highlights!.map((ms, i) => <span key={i} className="tag tag-green font-mono">{fmtOffset(ms)}</span>)}
+                </span>
+              )}
+              <span className="flex-1" />
+              {meeting.final_pass && (
+                <span className="tag tag-green" title="Transcrição refeita ao final, com separação das pessoas pela voz">
+                  <Check className="w-3 h-3" /> Transcrição final · ElevenLabs
+                </span>
+              )}
+              {!meeting.final_pass && finalAudio && (
+                <button className="btn btn-sm btn-accent" disabled={speakersBusy} onClick={runRetryFinalPass}
+                        title="O envio ao ElevenLabs falhou; o áudio ficou guardado">
+                  <RefreshCw className={clsx("w-3.5 h-3.5", speakersBusy && "animate-spin")} /> Tentar transcrição final de novo
+                </button>
+              )}
+              {meeting.segments?.some((s) => s.source === "system") && (
+                <button className="btn btn-sm" disabled={speakersBusy} onClick={runIdentifySpeakers}
+                        title="A IA separa as falas do áudio da chamada por pessoa">
+                  <Users className="w-3.5 h-3.5" />
+                  {speakersBusy ? "Identificando…" : meeting.segments?.some((s) => s.speaker) ? "Identificar de novo" : "Identificar quem falou"}
+                </button>
+              )}
+              {speakersMsg && <span className="text-xs text-surface-500 w-full text-right">{speakersMsg}</span>}
+            </div>
+          )}
+          {tab === "transcript" && (
             <TranscriptionPanel
               segments={meeting.segments ?? []}
               legacyTranscript={!meeting.segments?.length ? meeting.transcript : undefined}
@@ -457,8 +664,26 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
           )}
 
           {tab === "email" && (
-            <div className="card flex-1 min-h-0 p-4 overflow-y-auto">
-              <FollowupEmail meetingId={meeting.id} apiKey={apiKey} model={model} existingEmail={email} onGenerated={setEmail} />
+            <div className="card flex-1 min-h-0 p-4 overflow-y-auto flex flex-col gap-3">
+              <FollowupEmail meetingId={meeting.id} apiKey={apiKey} model={model} existingEmail={email} onGenerated={(e) => { setEmail(e); setEmailEn(null); }} />
+              {email && (
+                <div className="border-t border-surface-200 dark:border-surface-800 pt-3 flex flex-col gap-2">
+                  {emailEn ? (
+                    <>
+                      <div className="text-xs font-semibold text-surface-500">English version</div>
+                      <p className="text-sm leading-relaxed whitespace-pre-wrap select-text text-surface-800 dark:text-surface-200">{emailEn}</p>
+                      <button className="btn btn-sm self-start" onClick={() => copy("email", emailEn)}>
+                        {copied === "email" ? <Check className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />} {copied === "email" ? "Copiado" : "Copiar em inglês"}
+                      </button>
+                    </>
+                  ) : (
+                    <button className="btn btn-sm self-start" disabled={translating} onClick={() => translateEmail(email)}>
+                      <Sparkles className="w-3.5 h-3.5" /> {translating ? "Traduzindo…" : "Versão em inglês"}
+                    </button>
+                  )}
+                  {translateError && <span className="text-xs text-red-500">{translateError}</span>}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -499,6 +724,46 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
                 Reenviar para o JGRC
               </button>
             )}
+
+            {jgrcConfigured && !jgrcEventId && (
+              <div className="flex flex-col gap-2 pt-3 mt-1 border-t border-surface-200 dark:border-surface-800">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-surface-700 dark:text-surface-300">
+                  <CalendarDays className="w-3.5 h-3.5" /> Reunião do Outlook
+                </div>
+                {meeting.calendar_meeting_id ? (
+                  <>
+                    <span className="text-xs text-surface-500">
+                      Vinculada{meeting.client_name ? <> · <b className="text-surface-700 dark:text-surface-300">{meeting.client_name}</b></> : ""}
+                    </span>
+                    {!meeting.jgrc_draft_url && (
+                      <button className="btn btn-sm btn-accent" disabled={linkBusy} onClick={sendDraft}>
+                        <Send className="w-3.5 h-3.5" /> Enviar rascunho ao JGRC
+                      </button>
+                    )}
+                    <div className="flex gap-3">
+                      <button className="text-xs text-surface-500 hover:text-surface-800 dark:hover:text-surface-200" onClick={() => setLinkOpen(true)}>Trocar</button>
+                      <button className="text-xs text-surface-500 hover:text-red-500" disabled={linkBusy} onClick={unlink}>Desvincular</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-xs text-surface-500 leading-relaxed">Gravou sem vincular? Escolha a reunião da agenda; o resumo e as ações vão como rascunho.</span>
+                    <button className="btn btn-sm" onClick={() => setLinkOpen(true)}>
+                      <Link2 className="w-3.5 h-3.5" /> Vincular à reunião do Outlook
+                    </button>
+                  </>
+                )}
+                {linkNotice && (
+                  <span className={clsx("text-xs", linkNotice.ok ? "text-primary-600 dark:text-primary-400" : "text-red-500")}>{linkNotice.text}</span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="card p-4 flex flex-col gap-2">
+            <div className="font-semibold text-sm text-surface-900 dark:text-surface-100">Fotos</div>
+            <span className="text-xs text-surface-500 leading-relaxed">Slides, quadro, documentos. Entram no próximo resumo gerado.</span>
+            <PhotoStrip meetingId={meeting.id} attachments={meeting.attachments ?? []} onChange={() => onReload()} />
           </div>
 
           <div className="card p-4 flex flex-col gap-2">
@@ -533,6 +798,21 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
           </div>
         </div>
       </div>
+
+      {linkOpen && (
+        <LinkMeetingModal
+          mode="calendar"
+          recording={meeting}
+          onClose={() => setLinkOpen(false)}
+          onLinked={(r) => {
+            setLinkOpen(false);
+            setLinkNotice(r.draftError
+              ? { ok: false, text: `Vinculada, mas o rascunho não foi enviado: ${r.draftError}` }
+              : { ok: true, text: r.draftUrl ? "Vinculada e rascunho enviado ao JGRC." : "Vinculada." });
+            onReload();
+          }}
+        />
+      )}
 
       {jgrcModalOpen && (
         <JgrcExportModal

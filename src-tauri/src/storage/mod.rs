@@ -71,6 +71,51 @@ pub struct TranscriptSegment {
     /// Milissegundos desde o início da gravação (start do chunk, não o fim)
     pub timestamp_ms: u64,
     pub text: String,
+    /// Quem falou (só no áudio do sistema), identificado pela IA depois da gravação
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+}
+
+/// Foto anexada à reunião (slide, quadro, documento) — entra no resumo.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Attachment {
+    pub id: String,
+    pub file_name: String,
+    /// Momento da gravação em que foi anexada (ms desde o início), se foi durante
+    #[serde(default)]
+    pub offset_ms: Option<u64>,
+    pub added_at: DateTime<Utc>,
+}
+
+/// Modelo de resumo criado pelo usuário (Configurações → Modelos de resumo).
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SummaryTemplate {
+    pub id: String,
+    pub name: String,
+    /// O que o resumo deve cobrir e em que formato
+    pub instructions: String,
+}
+
+fn default_summary_templates() -> Vec<SummaryTemplate> {
+    vec![
+        SummaryTemplate {
+            id: "alocador".into(),
+            name: "Reunião com alocador".into(),
+            instructions: "Organize em seções curtas: Perfil do investidor (tipo, tamanho, mandato, \
+                restrições); Fundos e estratégias discutidos; Interesse demonstrado (aplicar, resgatar, \
+                valores e prazos citados); Objeções e dúvidas; Concorrentes mencionados; Próximos passos \
+                com responsáveis."
+                .into(),
+        },
+        SummaryTemplate {
+            id: "due_diligence".into(),
+            name: "Due diligence".into(),
+            instructions: "Organize por tema da diligência (equipe, processo de investimento, risco, \
+                compliance, operacional, ESG). Para cada tema, registre as perguntas feitas e o que foi \
+                respondido. Termine com pendências: documentos ou respostas a enviar, com responsável."
+                .into(),
+        },
+    ]
 }
 
 // ─── Meeting ──────────────────────────────────────────────────────────────────
@@ -110,6 +155,27 @@ pub struct Meeting {
     /// Próximos passos extraídos pela IA (enviados no rascunho do JGRC)
     #[serde(default)]
     pub actions: Option<Vec<crate::ai::ActionItem>>,
+    /// Momentos marcados como importantes durante a gravação (ms desde o início)
+    #[serde(default)]
+    pub highlights: Vec<u64>,
+    /// Nomes dos participantes (da reunião da agenda) — ajudam a identificar quem falou
+    #[serde(default)]
+    pub participants: Vec<String>,
+    /// Modelo de resumo do usuário (SummaryTemplate.id); None = template do tipo de reunião
+    #[serde(default)]
+    pub template_id: Option<String>,
+    /// Fotos anexadas (arquivos em meetings/attachments/{id}/)
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    /// Transcrição final aplicada (ex.: "elevenlabs:scribe_v2"); None = só a transcrição ao vivo
+    #[serde(default)]
+    pub final_pass: Option<String>,
+    /// Termos da reunião (fundos, cliente, contatos, participantes) usados na transcrição e no resumo
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
+    /// Temas da reunião ao longo do tempo (linha do tempo do Histórico)
+    #[serde(default)]
+    pub chapters: Vec<crate::ai::Chapter>,
 }
 
 impl Meeting {
@@ -131,6 +197,13 @@ impl Meeting {
             client_name: None,
             jgrc_draft_url: None,
             actions: None,
+            highlights: Vec::new(),
+            participants: Vec::new(),
+            template_id: None,
+            attachments: Vec::new(),
+            final_pass: None,
+            vocabulary: Vec::new(),
+            chapters: Vec::new(),
         }
     }
 }
@@ -309,6 +382,41 @@ pub struct AppSettings {
     /// Perfis de calibração salvos pelo usuário (max 3).
     #[serde(default)]
     pub calibration_snapshots: Vec<CalibrationSnapshot>,
+
+    /// Atalho global para marcar um momento importante durante a gravação
+    #[serde(default = "default_highlight_hotkey")]
+    pub highlight_hotkey: String,
+
+    /// Modelos de resumo do usuário (além dos tipos de reunião)
+    #[serde(default = "default_summary_templates")]
+    pub summary_templates: Vec<SummaryTemplate>,
+
+    /// Identificar quem falou no áudio do sistema ao fim da gravação (uma chamada extra à IA)
+    #[serde(default = "default_true")]
+    pub identify_speakers: bool,
+
+    /// Modelo de transcrição da OpenAI: "gpt-4o-transcribe" (padrão) ou "whisper-1"
+    #[serde(default = "default_openai_transcription_model")]
+    pub openai_transcription_model: String,
+
+    /// Transcrição final ao parar: "" (desligada) ou "elevenlabs" (Scribe v2, separa por voz)
+    #[serde(default)]
+    pub final_pass_provider: String,
+    #[serde(default)]
+    pub elevenlabs_api_key: String,
+    /// Pede ao ElevenLabs para não guardar áudio/texto (só funciona no plano Enterprise)
+    #[serde(default)]
+    pub elevenlabs_zero_retention: bool,
+}
+
+pub const DEFAULT_OPENAI_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
+
+fn default_openai_transcription_model() -> String {
+    DEFAULT_OPENAI_TRANSCRIPTION_MODEL.to_string()
+}
+
+fn default_highlight_hotkey() -> String {
+    "ctrl+shift+h".to_string()
 }
 
 fn default_hotkey() -> String {
@@ -450,6 +558,13 @@ impl AppSettings {
             setup_done: false,
             company: None,
             calibration_snapshots: vec![],
+            highlight_hotkey: default_highlight_hotkey(),
+            summary_templates: default_summary_templates(),
+            identify_speakers: true,
+            openai_transcription_model: default_openai_transcription_model(),
+            final_pass_provider: String::new(),
+            elevenlabs_api_key: String::new(),
+            elevenlabs_zero_retention: false,
         }
     }
 }
@@ -498,6 +613,48 @@ fn meeting_file_path(id: &str) -> Result<PathBuf> {
     let dir = app_data_dir()?.join("meetings");
     fs::create_dir_all(&dir).context("Falha ao criar diretório de reuniões")?;
     Ok(dir.join(format!("{id}.json")))
+}
+
+/// Pasta das fotos de uma reunião: meetings/attachments/{meeting_id}/
+fn attachments_dir(meeting_id: &str) -> Result<PathBuf> {
+    if meeting_id.contains(['/', '\\', '.']) {
+        anyhow::bail!("ID de reunião inválido");
+    }
+    Ok(app_data_dir()?.join("meetings").join("attachments").join(meeting_id))
+}
+
+fn attachment_path(meeting_id: &str, attachment_id: &str) -> Result<PathBuf> {
+    if attachment_id.contains(['/', '\\', '.']) {
+        anyhow::bail!("ID de anexo inválido");
+    }
+    Ok(attachments_dir(meeting_id)?.join(format!("{attachment_id}.jpg")))
+}
+
+/// Grava a foto (JPEG já reduzido pela UI) e devolve o registro para a reunião.
+pub fn save_attachment(meeting_id: &str, file_name: &str, bytes: &[u8], offset_ms: Option<u64>) -> Result<Attachment> {
+    let attachment = Attachment {
+        id: Uuid::new_v4().simple().to_string(),
+        file_name: file_name.chars().take(200).collect(),
+        offset_ms,
+        added_at: Utc::now(),
+    };
+    let path = attachment_path(meeting_id, &attachment.id)?;
+    fs::create_dir_all(path.parent().unwrap()).context("Falha ao criar pasta de anexos")?;
+    atomic_write(&path, bytes)?;
+    Ok(attachment)
+}
+
+pub fn read_attachment(meeting_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
+    let path = attachment_path(meeting_id, attachment_id)?;
+    fs::read(&path).with_context(|| format!("Anexo não encontrado: {}", path.display()))
+}
+
+pub fn delete_attachment_file(meeting_id: &str, attachment_id: &str) -> Result<()> {
+    let path = attachment_path(meeting_id, attachment_id)?;
+    if path.exists() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
 }
 
 fn in_progress_dir() -> Result<PathBuf> {
@@ -622,6 +779,7 @@ fn to_list_item(m: Meeting) -> Meeting {
         summary: m.summary.map(|s| MeetingSummary {
             summary: truncate_chars(&s.summary, LIST_SUMMARY_PREVIEW_CHARS),
             followup_email: None,
+            summary_en: None,
         }),
         ..m
     }
@@ -768,6 +926,11 @@ pub fn delete_meeting(id: &str) -> Result<()> {
         fs::remove_file(&path).context(format!("Falha ao remover {}", path.display()))?;
         log::info!("Reunião {id} removida");
     }
+    if let Ok(dir) = attachments_dir(id) {
+        let _ = fs::remove_dir_all(dir);
+    }
+    // Áudio guardado para a transcrição final (só existe se o envio falhou)
+    let _ = fs::remove_file(app_data_dir()?.join("meetings").join("audio").join(format!("{id}.pcm")));
     Ok(())
 }
 

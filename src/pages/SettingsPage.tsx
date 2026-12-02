@@ -2,15 +2,16 @@
 // Configurações (redesign): seções na coluna da esquerda, conteúdo à direita.
 
 import React, { useState } from "react";
-import { Settings, Keyboard, Link, Cpu } from "lucide-react";
+import { Settings, Keyboard, Link, Cpu, Sparkles } from "lucide-react";
 import clsx from "clsx";
 import { SettingsPanel } from "@/components/SettingsModal";
 
-export type SettingsTab = "config" | "modelos" | "shortcuts" | "jgrc";
+export type SettingsTab = "config" | "modelos" | "templates" | "shortcuts" | "jgrc";
 
 const TABS: { id: SettingsTab; label: string; hint: string; icon: React.ElementType }[] = [
   { id: "config",    label: "Geral",          hint: "Tema, áudio e microfone",        icon: Settings },
   { id: "modelos",   label: "Modelos & APIs", hint: "Transcrição e resumos",          icon: Cpu },
+  { id: "templates", label: "Modelos de resumo", hint: "Seus formatos e quem falou",  icon: Sparkles },
   { id: "shortcuts", label: "Atalhos",        hint: "Gravar, mutar e pausar",         icon: Keyboard },
   { id: "jgrc",      label: "JGRC",           hint: "Login, agenda e exportação",     icon: Link },
 ];

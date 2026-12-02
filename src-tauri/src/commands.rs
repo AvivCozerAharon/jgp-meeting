@@ -14,6 +14,7 @@ use crate::ai::{self, MeetingSummary};
 use crate::audio::{self, AudioCaptureState, AudioChunk, AudioSource};
 use crate::detection;
 use crate::export;
+use crate::final_pass;
 use crate::storage::{self, AppSettings, Meeting, MeetingType};
 use crate::transcription;
 
@@ -136,6 +137,10 @@ fn summary_credentials(settings: &storage::AppSettings) -> (String, &'static str
     }
 }
 
+pub fn summary_credentials_pub(settings: &storage::AppSettings) -> (String, &'static str) {
+    summary_credentials(settings)
+}
+
 // ─── Estado Global ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -154,6 +159,9 @@ pub struct CaptureSession {
     pub segments: Mutex<Vec<storage::TranscriptSegment>>,
     /// Transcrição plana (ArcSwap para leitura sem bloquear)
     pub transcript: ArcSwap<String>,
+    /// Termos da reunião (fundos, cliente, contatos, participantes, vocabulário) — vão no
+    /// `prompt` da transcrição (só gpt-4o-transcribe) para acertar a grafia
+    pub vocabulary: Mutex<Vec<String>>,
 }
 
 impl CaptureSession {
@@ -162,6 +170,7 @@ impl CaptureSession {
             meeting_id,
             segments: Mutex::new(Vec::new()),
             transcript: ArcSwap::from_pointee(String::new()),
+            vocabulary: Mutex::new(Vec::new()),
         }
     }
 
@@ -288,6 +297,84 @@ fn emit_processing(app: &AppHandle, source: Option<&str>) {
 
 /// Transcreve um chunk e insere o segmento na sessão.
 /// Retorna true se obteve texto não-vazio.
+/// Prompt da transcrição: lista de termos (até ~700 caracteres, os da reunião primeiro).
+fn vocabulary_prompt(terms: &[String]) -> String {
+    let mut out = String::from("Termos que podem aparecer: ");
+    for (i, t) in terms.iter().enumerate() {
+        if out.len() + t.len() + 2 > 700 {
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(t);
+    }
+    out.push('.');
+    out
+}
+
+/// Texto que é só a lista de termos repetida (o modelo "leu" o prompt num trecho sem fala).
+fn looks_like_prompt_echo(text: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("termos que podem aparecer") {
+        return true;
+    }
+    let set: std::collections::HashSet<String> = terms.iter().flat_map(|t| t.to_lowercase().split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    let words: Vec<String> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 2)
+        .map(String::from)
+        .collect();
+    words.len() >= 4 && words.iter().filter(|w| set.contains(*w)).count() * 10 >= words.len() * 8
+}
+
+/// Monta o vocabulário da reunião: participantes, cliente, contatos e fundos (do JGRC) e o
+/// vocabulário das Configurações — sem repetir, os específicos da reunião primeiro.
+fn build_vocabulary(participants: &[String], jgrc: Option<&serde_json::Value>, glossary: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        let t = t.trim();
+        if t.is_empty() || t.chars().count() > 50 || out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            return;
+        }
+        out.push(t.to_string());
+    };
+    participants.iter().for_each(|p| push(p));
+    if let Some(v) = jgrc {
+        if let Some(c) = v["client"].as_str() {
+            push(c);
+        }
+        for key in ["contacts", "funds"] {
+            v[key].as_array().into_iter().flatten().filter_map(|x| x.as_str()).for_each(&mut push);
+        }
+    }
+    glossary.split([',', ';', '\n']).for_each(&mut push);
+    out.truncate(150);
+    out
+}
+
+/// Termos do JGRC para a reunião (fundos; com a reunião da agenda, cliente e contatos).
+async fn fetch_meeting_vocabulary(calendar_meeting_id: Option<i64>) -> Option<serde_json::Value> {
+    let (base, cookie) = jgrc_session().ok()?;
+    let mut req = jgrc_http_client()
+        .ok()?
+        .get(format!("{base}/api/meeting_vocabulary.json"))
+        .header("Cookie", format!("_jgrc_session={cookie}"))
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(8));
+    if let Some(id) = calendar_meeting_id {
+        req = req.query(&[("calendar_meeting_id", id.to_string())]);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
 async fn process_chunk(
     chunk: AudioChunk,
     chunk_recv_ms: u64,
@@ -313,21 +400,31 @@ async fn process_chunk(
         }
     };
 
-    // Sem prompt: o Whisper trata o prompt como fala anterior e tende a ecoá-lo
-    // em silêncio (loops/hallucinations). Vocabulário/contexto do usuário foram
-    // movidos para o pós-processamento (ai::generate_summary).
+    // Recarrega as configurações a cada chunk (hallucinations, modelo) para refletir
+    // mudanças sem precisar reiniciar a gravação.
+    let settings_now = storage::load_settings().unwrap_or_default();
+    let hallucination_patterns = settings_now.hallucination_patterns.clone();
+
+    // Prompt com o vocabulário da reunião só no gpt-4o-transcribe: o Whisper trata o prompt
+    // como fala anterior e tende a ecoá-lo no silêncio (loops/hallucinations).
+    let vocabulary = session.vocabulary.lock().clone();
+    let prompt = (provider != "groq"
+        && settings_now.openai_transcription_model.starts_with("gpt-")
+        && !vocabulary.is_empty())
+    .then(|| vocabulary_prompt(&vocabulary));
+    // "auto" = deixa o modelo detectar (reunião em português e inglês)
+    let lang = (language != "auto" && !language.is_empty()).then_some(language);
+
     let result = match provider {
-        "groq" => transcription::transcribe_groq_verbose(wav_bytes, groq_key, Some(language), None).await,
-        _ => transcription::transcribe_audio_verbose(wav_bytes, api_key, Some(language), None).await,
+        "groq" => transcription::transcribe_groq_verbose(wav_bytes, groq_key, lang, None).await,
+        _ => transcription::transcribe_audio_verbose(wav_bytes, api_key, lang, prompt.as_deref()).await,
     };
 
-    // Recarrega a lista de hallucinations a cada chunk para refletir mudanças
-    // sem precisar reiniciar a gravação.
-    let hallucination_patterns: Vec<String> = storage::load_settings()
-        .map(|s| s.hallucination_patterns)
-        .unwrap_or_default();
-
     let got_text = match result {
+        Ok(tr) if !tr.text.is_empty() && looks_like_prompt_echo(&tr.text, &vocabulary) => {
+            log::debug!("Eco do vocabulário descartado: {:?}", tr.text);
+            false
+        }
         Ok(tr) if !tr.text.is_empty() => {
             let text = tr.text.clone();
             let is_filler = chunk.source == AudioSource::Microphone && {
@@ -391,6 +488,7 @@ fn insert_segment(
         source: source.clone(),
         timestamp_ms,
         text: text.clone(),
+        speaker: None,
     };
 
     let flat: String = {
@@ -453,7 +551,7 @@ async fn run_auto_summary(app: &AppHandle, meeting_id: &str) {
     log::info!("Auto-resumo iniciado para reunião {meeting_id}");
     let _ = app.emit("auto-summary-loading", meeting_id);
     let meeting_type = meeting.meeting_type.clone().unwrap_or_default();
-    let result = ai::generate_summary(
+    let result = ai::generate_summary_ex(
         &meeting.transcript,
         meeting.segments.as_deref(),
         &api_key,
@@ -463,6 +561,7 @@ async fn run_auto_summary(app: &AppHandle, meeting_id: &str) {
         &settings.whisper_prompt,
         &settings.whisper_glossary,
         "",
+        &summary_extras(&meeting, &settings),
     )
     .await;
 
@@ -476,11 +575,195 @@ async fn run_auto_summary(app: &AppHandle, meeting_id: &str) {
                 "auto-summary-done",
                 serde_json::json!({ "meeting_id": meeting_id, "summary": summary }),
             );
+            // Temas da linha do tempo (reuniões com mais de 5 min)
+            if meeting.duration_secs >= 300 {
+                if let Err(e) = chapters_for(meeting_id).await {
+                    log::warn!("Temas de {meeting_id} não gerados: {e}");
+                }
+            }
         }
         Err(e) => {
             log::error!("Auto-resumo falhou: {e}");
             let _ = app.emit("auto-summary-error", e.to_string());
         }
+    }
+}
+
+/// Extras do resumo de uma reunião: modelo do usuário, trechos dos momentos marcados e fotos.
+fn summary_extras(meeting: &Meeting, settings: &storage::AppSettings) -> ai::SummaryExtras {
+    const MAX_IMAGES: usize = 6;
+    let template = meeting
+        .template_id
+        .as_ref()
+        .and_then(|id| settings.summary_templates.iter().find(|t| &t.id == id))
+        .map(|t| (t.name.clone(), t.instructions.clone()));
+
+    // Para cada marcação: o que foi dito de 40 s antes até 10 s depois
+    let segs = meeting.segments.as_deref().unwrap_or(&[]);
+    let highlights = meeting
+        .highlights
+        .iter()
+        .filter_map(|&h| {
+            let text: Vec<String> = segs
+                .iter()
+                .filter(|s| s.timestamp_ms + 40_000 >= h && s.timestamp_ms <= h + 10_000)
+                .map(|s| {
+                    let who = if s.source == "mic" { "Eu".to_string() } else { s.speaker.clone().unwrap_or_else(|| "Outros".into()) };
+                    format!("{who}: {}", s.text.trim())
+                })
+                .collect();
+            (!text.is_empty()).then(|| format!("[{:02}:{:02}] {}", h / 60_000, (h / 1000) % 60, text.join(" / ")))
+        })
+        .collect();
+
+    let images = meeting
+        .attachments
+        .iter()
+        .take(MAX_IMAGES)
+        .filter_map(|a| storage::read_attachment(&meeting.id, &a.id).ok())
+        .map(|bytes| {
+            use base64::Engine;
+            format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+        })
+        .collect();
+
+    ai::SummaryExtras { template, highlights, images, vocabulary: meeting.vocabulary.clone() }
+}
+
+/// Gera e salva os temas da reunião (linha do tempo). Devolve a lista.
+async fn chapters_for(meeting_id: &str) -> Result<Vec<ai::Chapter>, String> {
+    let settings = storage::load_settings().unwrap_or_default();
+    let (api_key, endpoint) = summary_credentials(&settings);
+    if api_key.is_empty() {
+        return Err("Configure a chave da IA de resumos.".into());
+    }
+    let meeting = storage::load_meeting(meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
+    let segs = meeting.segments.clone().unwrap_or_default();
+    let chapters = ai::generate_chapters(&segs, &api_key, &settings.summary_model, endpoint)
+        .await
+        .map_err(|e| format!("Erro ao gerar os temas: {e}"))?;
+    let to_save = chapters.clone();
+    storage::update_meeting(meeting_id, move |m| m.chapters = to_save).map_err(|e| format!("Erro ao salvar: {e}"))?;
+    Ok(chapters)
+}
+
+/// Linha do tempo: "Gerar temas".
+#[tauri::command]
+pub async fn generate_meeting_chapters(meeting_id: String) -> Result<Vec<ai::Chapter>, String> {
+    chapters_for(&meeting_id).await
+}
+
+/// Versão em inglês do resumo (salva na reunião).
+#[tauri::command]
+pub async fn translate_meeting_summary(meeting_id: String) -> Result<String, String> {
+    let settings = storage::load_settings().unwrap_or_default();
+    let (api_key, endpoint) = summary_credentials(&settings);
+    if api_key.is_empty() {
+        return Err("Configure a chave da IA de resumos.".into());
+    }
+    let meeting = storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
+    let summary = meeting.summary.as_ref().map(|s| s.summary.clone()).filter(|s| !s.trim().is_empty())
+        .ok_or("Gere o resumo antes.")?;
+    let en = ai::translate_to_english(&summary, &api_key, &settings.summary_model, endpoint)
+        .await
+        .map_err(|e| format!("Erro ao traduzir: {e}"))?;
+    let to_save = en.clone();
+    storage::update_meeting(&meeting_id, move |m| {
+        if let Some(s) = m.summary.as_mut() {
+            s.summary_en = Some(to_save);
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
+    Ok(en)
+}
+
+/// Tradução avulsa para inglês (e-mail de follow-up).
+#[tauri::command]
+pub async fn translate_to_english(text: String) -> Result<String, String> {
+    let settings = storage::load_settings().unwrap_or_default();
+    let (api_key, endpoint) = summary_credentials(&settings);
+    if api_key.is_empty() {
+        return Err("Configure a chave da IA de resumos.".into());
+    }
+    ai::translate_to_english(&text, &api_key, &settings.summary_model, endpoint)
+        .await
+        .map_err(|e| format!("Erro ao traduzir: {e}"))
+}
+
+/// Identifica quem falou no áudio do sistema e grava em `segment.speaker`.
+/// Devolve quantos trechos ganharam nome.
+async fn identify_speakers_for(meeting_id: &str) -> Result<usize, String> {
+    let settings = storage::load_settings().unwrap_or_default();
+    let (api_key, endpoint) = summary_credentials(&settings);
+    if api_key.is_empty() {
+        return Err("Configure a chave da IA de resumos.".into());
+    }
+    let meeting = storage::load_meeting(meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
+    let segs = meeting.segments.clone().unwrap_or_default();
+    if !segs.iter().any(|s| s.source == "system") {
+        return Ok(0);
+    }
+    let names = ai::identify_speakers(&segs, &meeting.participants, &api_key, &settings.summary_model, endpoint)
+        .await
+        .map_err(|e| format!("Erro ao identificar falantes: {e}"))?;
+    let count = names.len();
+    storage::update_meeting(meeting_id, move |m| {
+        if let Some(segs) = m.segments.as_mut() {
+            for (i, s) in segs.iter_mut().enumerate() {
+                if s.source == "system" {
+                    s.speaker = names.get(&i).cloned();
+                }
+            }
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
+    Ok(count)
+}
+
+/// Fim da gravação: transcrição final pelo ElevenLabs. Devolve true se aplicou.
+async fn run_final_pass(app: &AppHandle, meeting_id: &str) -> bool {
+    let _ = app.emit("final-pass-loading", meeting_id);
+    match final_pass::run(meeting_id).await {
+        Ok(n) => {
+            log::info!("Transcrição final de {meeting_id}: {n} falas");
+            let _ = app.emit("final-pass-done", serde_json::json!({ "meeting_id": meeting_id, "turns": n }));
+            n > 0
+        }
+        Err(e) => {
+            log::warn!("Transcrição final de {meeting_id} falhou: {e}");
+            let _ = app.emit("final-pass-error", serde_json::json!({ "meeting_id": meeting_id, "error": e }));
+            false
+        }
+    }
+}
+
+/// Histórico: tenta de novo a transcrição final (o áudio fica guardado quando o envio falha).
+#[tauri::command]
+pub async fn retry_final_pass(meeting_id: String) -> Result<usize, String> {
+    if !final_pass::has_pending_audio(&meeting_id) {
+        return Err("O áudio desta gravação não está mais guardado.".into());
+    }
+    final_pass::run(&meeting_id).await
+}
+
+#[tauri::command]
+pub fn has_final_pass_audio(meeting_id: String) -> bool {
+    final_pass::has_pending_audio(&meeting_id)
+}
+
+/// Fim da gravação: identifica os falantes antes do resumo (se ligado nas configurações).
+async fn run_identify_speakers(app: &AppHandle, meeting_id: &str) {
+    let settings = storage::load_settings().unwrap_or_default();
+    if !settings.identify_speakers {
+        return;
+    }
+    match identify_speakers_for(meeting_id).await {
+        Ok(n) if n > 0 => {
+            log::info!("Falantes identificados em {n} trechos de {meeting_id}");
+            let _ = app.emit("speakers-identified", meeting_id);
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("Identificação de falantes de {meeting_id} falhou: {e}"),
     }
 }
 
@@ -504,6 +787,7 @@ pub async fn start_capture(
     state: State<'_, AppState>,
     meeting_type: Option<MeetingType>,
     calendar_link: Option<CalendarLink>,
+    template_id: Option<String>,
 ) -> Result<(), String> {
     if state.capture_state.is_capturing() {
         return Err("Captura já está em andamento".to_string());
@@ -535,6 +819,7 @@ pub async fn start_capture(
     // Inicializa reunião com o tipo selecionado e uma sessão nova só dela
     let mut meeting = Meeting::new();
     meeting.meeting_type = meeting_type.or(Some(settings.default_meeting_type.clone()));
+    meeting.template_id = template_id.filter(|id| settings.summary_templates.iter().any(|t| &t.id == id));
     // Gravação iniciada a partir da agenda do Outlook: já nasce vinculada à reunião
     if let Some(link) = calendar_link {
         meeting.calendar_meeting_id = Some(link.id);
@@ -542,8 +827,31 @@ pub async fn start_capture(
             meeting.title = subject;
         }
         meeting.client_name = link.client_name;
+        meeting.participants = link.participants;
     }
     let session = Arc::new(CaptureSession::new(meeting.id.clone()));
+    // Vocabulário: já começa com participantes + Configurações; o JGRC completa em segundo plano
+    meeting.vocabulary = build_vocabulary(&meeting.participants, None, &settings.whisper_glossary);
+    *session.vocabulary.lock() = meeting.vocabulary.clone();
+    {
+        let app_v = app.clone();
+        let session_v = Arc::clone(&session);
+        let participants = meeting.participants.clone();
+        let glossary = settings.whisper_glossary.clone();
+        let calendar_id = meeting.calendar_meeting_id;
+        tauri::async_runtime::spawn(async move {
+            let Some(jgrc) = fetch_meeting_vocabulary(calendar_id).await else { return };
+            let vocab = build_vocabulary(&participants, Some(&jgrc), &glossary);
+            log::info!("Vocabulário da reunião: {} termos", vocab.len());
+            *session_v.vocabulary.lock() = vocab.clone();
+            let state = app_v.state::<AppState>();
+            if state.is_current_session(&session_v) {
+                if let Some(m) = state.current_meeting.lock().as_mut() {
+                    m.vocabulary = vocab;
+                }
+            }
+        });
+    }
 
     *state.session.lock() = Arc::clone(&session);
     *state.current_meeting.lock() = Some(meeting);
@@ -597,6 +905,18 @@ pub async fn start_capture(
     let app_clone    = app.clone();
     let session_w    = Arc::clone(&session);
     let worker_guard = WorkerGuard::new(&app);
+    // Transcrição final (ElevenLabs): guarda o áudio da chamada para mandar inteiro ao parar
+    let mut final_writer = if final_pass::enabled(&settings) {
+        match final_pass::TimelineWriter::create(&session.meeting_id) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                log::warn!("Transcrição final desligada nesta gravação: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Worker de transcrição.
     //
@@ -624,6 +944,18 @@ pub async fn start_capture(
                 continue;
             }
             let chunk_recv_ms = recording_start.elapsed().as_millis() as u64;
+            if matches!(chunk.source, AudioSource::System) {
+                let failed = match final_writer.as_mut() {
+                    Some(w) => {
+                        let start_ms = chunk_recv_ms.saturating_sub((chunk.duration_secs * 1000.0) as u64);
+                        w.write_chunk(&chunk, start_ms).map_err(|e| log::warn!("Áudio da transcrição final: {e}")).is_err()
+                    }
+                    None => false,
+                };
+                if failed {
+                    final_writer = None;
+                }
+            }
             let sem2      = Arc::clone(&sem);
             let app2      = app_clone.clone();
             let provider2 = provider_str.clone();
@@ -679,6 +1011,13 @@ pub async fn start_capture(
         // Libera o card da reunião na UI
         emit_draining(&app_clone, 0, 0, None);
 
+        // Transcrição final com o Scribe v2 (já separa por voz); senão, quem falou pela IA de texto.
+        // Os dois antes do resumo, para ele atribuir falas e ações à pessoa certa.
+        let had_final = final_writer.take().is_some();
+        let final_done = had_final && run_final_pass(&app_clone, &meeting_id).await;
+        if !final_done {
+            run_identify_speakers(&app_clone, &meeting_id).await;
+        }
         run_auto_summary(&app_clone, &meeting_id).await;
         // Gravação vinculada à agenda: resumo + ações viram rascunho no JGRC
         run_calendar_draft(&app_clone, &meeting_id).await;
@@ -1594,7 +1933,7 @@ pub async fn generate_and_save_summary(
     let focus_str = focus.unwrap_or_default();
     let segs_ref = meeting.segments.as_deref();
 
-    let summary = ai::generate_summary(
+    let summary = ai::generate_summary_ex(
         &meeting.transcript,
         segs_ref,
         &api_key,
@@ -1604,6 +1943,7 @@ pub async fn generate_and_save_summary(
         &settings.whisper_prompt,
         &settings.whisper_glossary,
         &focus_str,
+        &summary_extras(&meeting, &settings),
     )
     .await
     .map_err(|e| format!("Erro ao gerar resumo: {e}"))?;
@@ -2471,6 +2811,9 @@ pub struct CalendarLink {
     pub id: i64,
     pub subject: Option<String>,
     pub client_name: Option<String>,
+    /// Nomes dos participantes do convite (ajudam a identificar quem falou)
+    #[serde(default)]
+    pub participants: Vec<String>,
 }
 
 /// (url base, cookie) da sessão JGRC salva no login pela WebView.
@@ -2505,14 +2848,23 @@ fn jgrc_status_error(status: reqwest::StatusCode) -> String {
 
 /// Reuniões do usuário logado (janela -12h..+12h). `sync` relê a agenda no Outlook na hora.
 #[tauri::command]
-pub async fn jgrc_my_meetings(sync: Option<bool>) -> Result<serde_json::Value, String> {
+pub async fn jgrc_my_meetings(
+    sync: Option<bool>,
+    from: Option<String>,
+    to: Option<String>,
+    all: Option<bool>,
+) -> Result<serde_json::Value, String> {
     let (base, cookie) = jgrc_session()?;
-    let url = format!(
-        "{base}/api/my_meetings.json{}",
-        if sync.unwrap_or(false) { "?sync=1" } else { "" }
-    );
+    // Sem from/to: janela do aviso (-12h..+12h). Com from/to + all: aba Agenda.
+    let mut query: Vec<(&str, String)> = Vec::new();
+    if sync.unwrap_or(false) { query.push(("sync", "1".into())); }
+    if let Some(f) = from { query.push(("from", f)); }
+    if let Some(t) = to { query.push(("to", t)); }
+    if all.unwrap_or(false) { query.push(("all", "1".into())); }
+    let url = format!("{base}/api/my_meetings.json");
     let resp = jgrc_http_client()?
         .get(&url)
+        .query(&query)
         .header("Cookie", format!("_jgrc_session={cookie}"))
         .header("Accept", "application/json")
         .send()
@@ -2522,9 +2874,41 @@ pub async fn jgrc_my_meetings(sync: Option<bool>) -> Result<serde_json::Value, S
     if !status.is_success() {
         return Err(jgrc_status_error(status));
     }
-    resp.json::<serde_json::Value>()
+    let mut json = resp.json::<serde_json::Value>()
         .await
-        .map_err(|e| format!("Resposta inválida do JGRC: {e}"))
+        .map_err(|e| format!("Resposta inválida do JGRC: {e}"))?;
+    // Os links (event_path/register_path) vêm relativos — a UI monta com o endereço do JGRC
+    json["base_url"] = serde_json::Value::String(base.trim_end_matches('/').to_string());
+    Ok(json)
+}
+
+/// Vincula (ou desvincula, com `link = None`) uma gravação já feita a uma reunião da agenda.
+/// Trocar o vínculo apaga o link do rascunho antigo; o envio do novo é pelo send_calendar_draft.
+#[tauri::command]
+pub async fn link_calendar_meeting(meeting_id: String, link: Option<CalendarLink>) -> Result<Meeting, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        storage::update_meeting(&meeting_id, move |m| {
+            if m.calendar_meeting_id != link.as_ref().map(|l| l.id) {
+                m.jgrc_draft_url = None;
+            }
+            match link {
+                Some(l) => {
+                    m.calendar_meeting_id = Some(l.id);
+                    m.client_name = l.client_name;
+                    if !l.participants.is_empty() {
+                        m.participants = l.participants;
+                    }
+                }
+                None => {
+                    m.calendar_meeting_id = None;
+                    m.client_name = None;
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("Erro ao vincular: {e}"))?
+    .map_err(|e| format!("Erro ao vincular: {e}"))
 }
 
 /// Abre (ou atualiza) a janelinha sempre visível "Gravar reunião com X?".
@@ -2599,7 +2983,7 @@ async fn push_calendar_draft(meeting_id: &str) -> Result<String, String> {
     if !api_key.is_empty() && !meeting.transcript.trim().is_empty() {
         if summary_text.trim().is_empty() {
             let meeting_type = meeting.meeting_type.clone().unwrap_or_default();
-            match ai::generate_summary(
+            match ai::generate_summary_ex(
                 &meeting.transcript,
                 meeting.segments.as_deref(),
                 &api_key,
@@ -2609,6 +2993,7 @@ async fn push_calendar_draft(meeting_id: &str) -> Result<String, String> {
                 &settings.whisper_prompt,
                 &settings.whisper_glossary,
                 "",
+                &summary_extras(&meeting, &settings),
             )
             .await
             {
@@ -2694,6 +3079,92 @@ async fn run_calendar_draft(app: &AppHandle, meeting_id: &str) {
     }
 }
 
+// ─── Momentos marcados, fotos, modelo de resumo e falantes ───────────────────
+
+/// Marca o momento atual da gravação como importante (botão ou atalho global).
+pub fn do_mark_highlight(app: &AppHandle) -> Result<u64, String> {
+    let state = app.state::<AppState>();
+    if !state.capture_state.is_capturing() {
+        return Err("Nenhuma gravação em andamento".into());
+    }
+    let ms = state.capture_start.lock().map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
+    if let Some(m) = state.current_meeting.lock().as_mut() {
+        m.highlights.push(ms);
+    }
+    let _ = app.emit("highlight-marked", ms);
+    Ok(ms)
+}
+
+#[tauri::command]
+pub fn mark_highlight(app: AppHandle) -> Result<u64, String> {
+    do_mark_highlight(&app)
+}
+
+/// Anexa uma foto (JPEG em base64, já reduzido pela UI). `meeting_id = None` → gravação em andamento.
+#[tauri::command]
+pub async fn add_attachment(
+    app: AppHandle,
+    meeting_id: Option<String>,
+    file_name: String,
+    data_base64: String,
+) -> Result<storage::Attachment, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim_start_matches("data:image/jpeg;base64,"))
+        .map_err(|e| format!("Imagem inválida: {e}"))?;
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("Imagem grande demais (máx. 8 MB).".into());
+    }
+    let state = app.state::<AppState>();
+
+    // Durante a gravação: entra na reunião em memória (o stop salva junto)
+    let live = {
+        let current = state.current_meeting.lock();
+        current.as_ref().map(|m| m.id.clone()).filter(|id| meeting_id.as_deref().map_or(true, |m| m == id))
+    };
+    if let Some(id) = live.filter(|_| state.capture_state.is_capturing()) {
+        let offset = state.capture_start.lock().map(|s| s.elapsed().as_millis() as u64);
+        let att = storage::save_attachment(&id, &file_name, &bytes, offset).map_err(|e| e.to_string())?;
+        if let Some(m) = state.current_meeting.lock().as_mut() {
+            m.attachments.push(att.clone());
+        }
+        return Ok(att);
+    }
+
+    let id = meeting_id.ok_or("Nenhuma gravação em andamento")?;
+    let att = storage::save_attachment(&id, &file_name, &bytes, None).map_err(|e| e.to_string())?;
+    let to_push = att.clone();
+    storage::update_meeting(&id, move |m| m.attachments.push(to_push)).map_err(|e| e.to_string())?;
+    Ok(att)
+}
+
+/// Foto como data URL, para mostrar na tela.
+#[tauri::command]
+pub async fn get_attachment(meeting_id: String, attachment_id: String) -> Result<String, String> {
+    use base64::Engine;
+    let bytes = storage::read_attachment(&meeting_id, &attachment_id).map_err(|e| e.to_string())?;
+    Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+#[tauri::command]
+pub async fn delete_attachment(meeting_id: String, attachment_id: String) -> Result<Meeting, String> {
+    let _ = storage::delete_attachment_file(&meeting_id, &attachment_id);
+    storage::update_meeting(&meeting_id, move |m| m.attachments.retain(|a| a.id != attachment_id))
+        .map_err(|e| e.to_string())
+}
+
+/// Troca o modelo de resumo de uma reunião salva (None = template do tipo de reunião).
+#[tauri::command]
+pub async fn set_meeting_template(meeting_id: String, template_id: Option<String>) -> Result<Meeting, String> {
+    storage::update_meeting(&meeting_id, move |m| m.template_id = template_id).map_err(|e| e.to_string())
+}
+
+/// Botão "Identificar quem falou" no histórico.
+#[tauri::command]
+pub async fn identify_meeting_speakers(meeting_id: String) -> Result<usize, String> {
+    identify_speakers_for(&meeting_id).await
+}
+
 /// Gravações interrompidas recuperadas no startup (entrega uma vez e limpa).
 #[tauri::command]
 pub fn take_recovered_meetings(state: State<'_, AppState>) -> Vec<storage::RecoveredMeeting> {
@@ -2715,6 +3186,21 @@ pub async fn open_jgrc_url(url: String) -> Result<(), String> {
         return Err("URL fora do JGRC".to_string());
     }
     open::that(&url).map_err(|e| format!("Erro ao abrir o navegador: {e}"))
+}
+
+/// "Entrar na reunião": abre o link do Teams/Zoom/Meet do convite (só https desses serviços).
+#[tauri::command]
+pub async fn open_meeting_join_url(url: String) -> Result<(), String> {
+    const HOSTS: [&str; 4] = ["teams.microsoft.com", "teams.live.com", "zoom.us", "meet.google.com"];
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or("")
+        .to_lowercase();
+    if !HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{h}"))) {
+        return Err("Link de reunião não reconhecido".to_string());
+    }
+    open::that(&url).map_err(|e| format!("Erro ao abrir o link: {e}"))
 }
 
 // ─── Feature 12: Detecção de apps ────────────────────────────────────────────

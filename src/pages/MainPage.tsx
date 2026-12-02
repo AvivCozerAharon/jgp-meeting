@@ -8,7 +8,11 @@ import React, { useState, useCallback, useEffect } from "react";
 import clsx from "clsx";
 import {
   Mic, MicOff, AlertCircle, X, Volume2, Pause, Play, Square, CalendarDays, History, Link2, Sparkles, Check,
+  Bookmark, Image as ImageIcon,
 } from "lucide-react";
+import { PhotoStrip } from "@/components/PhotoStrip";
+import { fmtOffset, markHighlight } from "@/services/meetingExtrasService";
+import { getSettings } from "@/services/storageService";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -21,7 +25,7 @@ import { WaveformBars } from "@/components/WaveformBars";
 import { TranscriptionPanel } from "@/components/TranscriptionPanel";
 import { DetectionBanner } from "@/components/DetectionBanner";
 import { PostRecordingPanel } from "@/components/PostRecordingPanel";
-import type { CalendarLink, CalendarMeeting, Meeting, MeetingType } from "@/types";
+import type { Attachment, CalendarLink, CalendarMeeting, Meeting, MeetingType, SummaryTemplate } from "@/types";
 import { MEETING_TYPE_LABELS } from "@/types";
 import type { CalendarMeetingsState } from "@/hooks/useCalendarMeetings";
 import { toCalendarLink } from "@/services/calendarService";
@@ -73,6 +77,8 @@ interface MainPageProps {
   calendar?: CalendarMeetingsState;
   /** Abre uma reunião no Histórico */
   onOpenMeeting?: (meetingId: string) => void;
+  /** Abre a aba Agenda */
+  onOpenCalendar?: () => void;
 }
 
 /** Gravação que acabou de parar e está sendo finalizada */
@@ -82,7 +88,7 @@ interface PostState {
   duration: number;
 }
 
-export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingChange, calendar, onOpenMeeting }) => {
+export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingChange, calendar, onOpenMeeting, onOpenCalendar }) => {
   const [captureState, captureActions] = useAudioCapture();
   const [transcriptionState, transcriptionActions] = useTranscription();
   const draining = useDraining();
@@ -92,6 +98,31 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
   const [activeLink, setActiveLink] = useState<CalendarLink | null>(null);
   const [post, setPost] = useState<PostState | null>(null);
   const [recent, setRecent] = useState<Meeting[]>([]);
+  // Modelos de resumo do usuário (Configurações) e o escolhido para a próxima gravação
+  const [templates, setTemplates] = useState<SummaryTemplate[]>([]);
+  const [templateId, setTemplateId] = useState<string | null>(null);
+  const [highlightHotkey, setHighlightHotkey] = useState("ctrl+shift+h");
+  // Gravação em andamento: momentos marcados e fotos
+  const [marks, setMarks] = useState<number[]>([]);
+  const [livePhotos, setLivePhotos] = useState<Attachment[]>([]);
+
+  useEffect(() => {
+    getSettings().then((s) => {
+      setTemplates(s.summary_templates ?? []);
+      if (s.highlight_hotkey) setHighlightHotkey(s.highlight_hotkey);
+    }).catch(console.error);
+  // recarrega ao terminar uma gravação (pode ter editado os modelos nas Configurações)
+  }, [captureState.isCapturing]);
+
+  // Marcação feita pelo botão ou pelo atalho global
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<number>("highlight-marked", (e) => setMarks((m) => [...m, e.payload]))
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; })
+      .catch(console.error);
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
 
   const { isCapturing, micMuted, processingSource, error, duration, isPaused } = captureState;
 
@@ -130,11 +161,13 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
   const handleStart = useCallback(async (link?: CalendarLink | null) => {
     setPost(null);
     setActiveLink(link ?? null);
-    await captureActions.start(link ? "commercial" : meetingType, link ?? null);
+    setMarks([]);
+    setLivePhotos([]);
+    await captureActions.start(link ? "commercial" : meetingType, link ?? null, templateId);
     transcriptionActions.clearTranscript();
     transcriptionActions.unmuteUpdates();
     invoke("open_compliance_window").catch(console.error);
-  }, [captureActions, transcriptionActions, meetingType]);
+  }, [captureActions, transcriptionActions, meetingType, templateId]);
 
   const handleStop = useCallback(async () => {
     // O cleanup (e a tela "Finalizando") vem do listener de "recording-stopped",
@@ -302,6 +335,10 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
                 <button className={clsx("btn", isPaused && "!text-amber-500")} onClick={captureActions.togglePause}>
                   {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}{isPaused ? "Retomar" : "Pausar"}
                 </button>
+                <button className="btn" onClick={() => markHighlight().catch(console.error)}
+                        title={`Marca este momento como importante — o resumo dá destaque (${highlightHotkey.replace(/\+/g, " ")})`}>
+                  <Bookmark className="w-4 h-4" /> Marcar momento{marks.length > 0 && <span className="tag tag-green !py-0">{marks.length}</span>}
+                </button>
                 <div className="flex-1" />
                 <span className="text-xs text-surface-500">Ctrl Shift R para parar</span>
                 <button className="btn btn-danger" onClick={handleStop}>
@@ -338,6 +375,28 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
                     Gravação avulsa. Depois você pode exportar para o JGRC pelo Histórico.
                   </p>
                 )}
+              </div>
+              <div className="card p-4 flex flex-col gap-2.5">
+                <div className="flex items-center gap-2 font-semibold text-sm text-surface-900 dark:text-surface-100">
+                  <Bookmark className="w-4 h-4" /> Momentos marcados
+                </div>
+                {marks.length === 0 ? (
+                  <p className="text-[12.5px] text-surface-500 leading-relaxed">
+                    Aperte <span className="font-mono text-xs">{highlightHotkey.replace(/\+/g, " ")}</span> ou “Marcar momento”
+                    quando algo importante for dito. O resumo dá destaque a esses trechos.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {marks.map((ms, i) => <span key={i} className="tag tag-green font-mono">{fmtOffset(ms)}</span>)}
+                  </div>
+                )}
+              </div>
+              <div className="card p-4 flex flex-col gap-2.5">
+                <div className="flex items-center gap-2 font-semibold text-sm text-surface-900 dark:text-surface-100">
+                  <ImageIcon className="w-4 h-4" /> Fotos
+                </div>
+                <p className="text-[12.5px] text-surface-500 leading-relaxed">Slide, quadro ou documento: anexe ou cole (Ctrl+V). Entram no resumo.</p>
+                <PhotoStrip meetingId={null} attachments={livePhotos} onChange={setLivePhotos} pasteEnabled compact />
               </div>
               <div className="card p-4 flex flex-col gap-2.5">
                 <div className="font-semibold text-sm text-surface-900 dark:text-surface-100">Fontes de áudio</div>
@@ -389,11 +448,26 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
                   <div className="text-xs text-surface-500 mb-2">Tipo de reunião (define o modelo do resumo)</div>
                   <div className="flex flex-wrap gap-1.5">
                     {TYPE_CHIPS.map((t) => (
-                      <button key={t} className={clsx("chip", meetingType === t && "chip-on")} onClick={() => setMeetingType(t)}>
+                      <button key={t} className={clsx("chip", !templateId && meetingType === t && "chip-on")}
+                              onClick={() => { setMeetingType(t); setTemplateId(null); }}>
                         {MEETING_TYPE_LABELS[t]}
                       </button>
                     ))}
                   </div>
+                  {templates.length > 0 && (
+                    <>
+                      <div className="text-xs text-surface-500 mt-3 mb-2">Seus modelos</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {templates.map((t) => (
+                          <button key={t.id} title={t.instructions}
+                                  className={clsx("chip", templateId === t.id && "chip-on")}
+                                  onClick={() => setTemplateId(templateId === t.id ? null : t.id)}>
+                            <Sparkles className="w-3 h-3" /> {t.name}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -417,6 +491,12 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
             <div className="card self-start overflow-hidden">
               <div className="flex items-center gap-2 px-4 pt-4 font-semibold text-sm text-surface-900 dark:text-surface-100">
                 <CalendarDays className="w-4 h-4" /> Agenda de hoje <span className="font-normal text-surface-500">· Outlook</span>
+                <span className="flex-1" />
+                {onOpenCalendar && (
+                  <button className="text-xs font-medium text-primary-600 dark:text-primary-400 hover:underline" onClick={onOpenCalendar}>
+                    Ver agenda
+                  </button>
+                )}
               </div>
               <div className="mt-2.5">
                 {calendar?.error ? (

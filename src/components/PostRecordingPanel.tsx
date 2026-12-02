@@ -38,6 +38,9 @@ export const PostRecordingPanel: React.FC<Props> = ({
   const [draftUrl, setDraftUrl] = useState<string | null>(null);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [meeting, setMeeting] = useState<Meeting | null>(null);
+  // Transcrição final (ElevenLabs), quando ligada nas Configurações
+  const [finalState, setFinalState] = useState<StepState | null>(null);
+  const [finalError, setFinalError] = useState<string | null>(null);
 
   useEffect(() => {
     getSettings().then((s) => setAutoSummary(!!s.auto_summary)).catch(() => setAutoSummary(false));
@@ -50,6 +53,13 @@ export const PostRecordingPanel: React.FC<Props> = ({
     const add = (p: Promise<() => void>) =>
       p.then((fn) => { if (cancelled) fn(); else unlisteners.push(fn); }).catch(console.error);
 
+    add(listen<string>("final-pass-loading", (e) => { if (e.payload === meetingId) setFinalState("run"); }));
+    add(listen<{ meeting_id: string }>("final-pass-done", (e) => { if (e.payload.meeting_id === meetingId) setFinalState("done"); }));
+    add(listen<{ meeting_id: string; error: string }>("final-pass-error", (e) => {
+      if (e.payload.meeting_id !== meetingId) return;
+      setFinalState("error");
+      setFinalError(e.payload.error);
+    }));
     add(listen<string>("auto-summary-loading", (e) => { if (e.payload === meetingId) setSummaryState("run"); }));
     add(listen<{ meeting_id: string }>("auto-summary-done", (e) => { if (e.payload.meeting_id === meetingId) setSummaryState("done"); }));
     add(listen<string>("auto-summary-error", () => setSummaryState((s) => (s === "run" ? "error" : s))));
@@ -103,6 +113,13 @@ export const PostRecordingPanel: React.FC<Props> = ({
   const steps: { label: string; detail?: string; state: StepState }[] = [
     { label: "Transcrevendo os últimos trechos", detail: draining && drainTotal > 0 ? `${drainDone} de ${drainTotal}` : undefined, state: transcriptState },
   ];
+  if (finalState) {
+    steps.push({
+      label: "Transcrição final e separação por voz",
+      detail: finalState === "error" ? `Não deu certo — ficou a transcrição ao vivo. ${finalError ?? ""}` : "ElevenLabs Scribe v2",
+      state: finalState,
+    });
+  }
   if (link) {
     steps.push({ label: "Escrevendo o resumo e separando as ações", state: summaryState });
     steps.push({ label: "Enviando rascunho ao JGRC", detail: "Reuniões do Outlook", state: draftState });

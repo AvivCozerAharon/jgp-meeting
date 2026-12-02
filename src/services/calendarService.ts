@@ -3,17 +3,31 @@
 // JGRC do app. Usada para avisar na hora da reunião e gravar já vinculado.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { CalendarMeeting, CalendarLink } from "@/types";
+import type { CalendarMeeting, CalendarLink, Meeting } from "@/types";
 
 export interface MyMeetingsResponse {
   /** null quando não houve sincronização nesta chamada; false = agenda não compartilhada */
   calendar_shared: boolean | null;
   meetings: CalendarMeeting[];
+  /** Endereço do JGRC (para montar event_path/register_path) */
+  base_url?: string;
 }
 
 /** Reuniões do usuário logado no JGRC (janela -12h..+12h). `sync` relê a agenda na hora. */
 export async function fetchMyMeetings(sync: boolean): Promise<MyMeetingsResponse> {
   return await invoke<MyMeetingsResponse>("jgrc_my_meetings", { sync });
+}
+
+/** Aba Agenda: todas as reuniões (qualquer status) entre `from` e `to` (até 31 dias). */
+export async function fetchCalendarRange(from: Date, to: Date, sync: boolean): Promise<MyMeetingsResponse> {
+  return await invoke<MyMeetingsResponse>("jgrc_my_meetings", {
+    sync, from: from.toISOString(), to: to.toISOString(), all: true,
+  });
+}
+
+/** Vincula uma gravação já feita a uma reunião da agenda (`null` desvincula). */
+export async function linkCalendarMeeting(meetingId: string, link: CalendarLink | null): Promise<Meeting> {
+  return await invoke<Meeting>("link_calendar_meeting", { meetingId, link });
 }
 
 /** Abre a janelinha "Gravar reunião com X?" (sempre visível). */
@@ -35,6 +49,13 @@ export async function openJgrcUrl(url: string): Promise<void> {
   await invoke("open_jgrc_url", { url });
 }
 
+/** Abre o link do Teams/Zoom/Meet do convite. */
+export async function openJoinUrl(url: string): Promise<void> {
+  await invoke("open_meeting_join_url", { url });
+}
+
 export function toCalendarLink(meeting: CalendarMeeting): CalendarLink {
-  return { id: meeting.id, subject: meeting.subject, client_name: meeting.client?.name ?? null };
+  const people = meeting.participants?.map((p) => p.name || p.email)
+    ?? meeting.attendees.map((a) => a.name || a.email);
+  return { id: meeting.id, subject: meeting.subject, client_name: meeting.client?.name ?? null, participants: people };
 }

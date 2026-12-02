@@ -39,6 +39,7 @@ import { getSettings, saveSettings } from "@/services/storageService";
 import { Spinner } from "./LoadingSpinner";
 import { TagManager } from "./TagManager";
 import { MicCalibrationWizard } from "./MicCalibrationWizard";
+import { SummaryTemplatesEditor } from "./SummaryTemplatesEditor";
 
 const ALL_MEETING_TYPES: MeetingType[] = [
   'general', 'standup', 'one_on_one', 'retrospective', 'commercial', 'interview',
@@ -52,7 +53,7 @@ const SUPPORTED_MODELS = [
 ];
 
 const TRANSCRIPTION_PROVIDERS = [
-  { value: "openai", label: "OpenAI Whisper" },
+  { value: "openai", label: "OpenAI" },
   { value: "groq",   label: "Groq (rápido)" },
 ];
 
@@ -97,7 +98,7 @@ const SUPPORTED_LANGUAGES = [
   { value: "pt", label: "Português (pt)" },
   { value: "en", label: "English (en)" },
   { value: "es", label: "Español (es)" },
-  { value: "", label: "Auto-detectar" },
+  { value: "", label: "Automático — reuniões em português e inglês (o resumo sai em português)" },
 ];
 
 const CHUNK_DURATIONS = [
@@ -107,7 +108,7 @@ const CHUNK_DURATIONS = [
   { value: 30, label: "30 segundos (mais econômico)" },
 ];
 
-type SettingsTab = "config" | "modelos" | "shortcuts" | "jgrc";
+type SettingsTab = "config" | "modelos" | "templates" | "shortcuts" | "jgrc";
 
 interface SettingsPanelProps {
   className?: string;
@@ -156,6 +157,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
     theme: "dark",
     setup_done: false,
     calibration_snapshots: [],
+    highlight_hotkey: "ctrl+shift+h",
+    summary_templates: [],
+    identify_speakers: true,
+    openai_transcription_model: "gpt-4o-transcribe",
+    final_pass_provider: "",
+    elevenlabs_api_key: "",
+    elevenlabs_zero_retention: false,
   });
   const [isLoading, setIsLoading] = useState(true);
   const [saveStatus, setSaveStatus] = useState<"idle" | "success" | "error">("idle");
@@ -749,6 +757,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
                   {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+              <label className="text-xs font-medium text-surface-600 dark:text-surface-400 mt-3 mb-1.5 block">Modelo de transcrição</label>
+              <div className="flex gap-2">
+                {[
+                  { value: "gpt-4o-transcribe", label: "GPT-4o Transcribe", hint: "Mais preciso · mesmo preço" },
+                  { value: "whisper-1", label: "Whisper", hint: "Modelo antigo" },
+                ].map((o) => (
+                  <button key={o.value} onClick={() => updateSetting("openai_transcription_model", o.value)}
+                          className={clsx("flex-1 text-left px-3 py-2 rounded-xl border text-sm transition-all",
+                                          (settings.openai_transcription_model || "gpt-4o-transcribe") === o.value
+                                            ? "border-primary-500 bg-primary-500/10 text-surface-900 dark:text-surface-100"
+                                            : "border-surface-200 dark:border-surface-700 text-surface-600 dark:text-surface-400 hover:border-surface-300")}>
+                    <span className="block font-medium">{o.label}</span>
+                    <span className="block text-[11px] text-surface-500">{o.hint}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -826,6 +850,48 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
             </select>
           </div>
         </div>
+      </SettingSection>
+
+      {/* ── Bloco 1b: Transcrição final (ElevenLabs Scribe v2) ── */}
+      <SettingSection
+        icon={<Sparkles className="w-4 h-4 text-surface-500" />}
+        title="Transcrição final (opcional)"
+        description="Ao parar a gravação, o áudio da chamada inteiro é transcrito de novo pelo ElevenLabs Scribe v2: mais preciso, separa as pessoas pela voz e usa o vocabulário acima como termos fixos. A transcrição ao vivo continua igual. Custa ~US$ 0,20 por hora de áudio."
+      >
+        <label className="flex items-center gap-2.5 cursor-pointer">
+          <input type="checkbox" className="w-4 h-4 accent-primary-500"
+                 checked={settings.final_pass_provider === "elevenlabs"}
+                 onChange={(e) => updateSetting("final_pass_provider", e.target.checked ? "elevenlabs" : "")} />
+          <span className="text-sm text-surface-800 dark:text-surface-200">Usar ElevenLabs Scribe v2 ao final de cada gravação</span>
+        </label>
+        {settings.final_pass_provider === "elevenlabs" && (
+          <div className="flex flex-col gap-3 mt-2">
+            <div>
+              <label className="text-xs font-medium text-surface-600 dark:text-surface-400 mb-1.5 flex items-center gap-1.5">
+                <Key className="w-3.5 h-3.5" /> Chave da API ElevenLabs
+              </label>
+              <input
+                type={showKey ? "text" : "password"}
+                value={settings.elevenlabs_api_key ?? ""}
+                onChange={(e) => updateSetting("elevenlabs_api_key", e.target.value)}
+                placeholder="sk_..."
+                className="w-full px-3 py-2.5 text-sm font-mono rounded-xl border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800/60 text-surface-800 dark:text-surface-200 focus:outline-none focus:ring-2 focus:ring-primary-500"
+              />
+            </div>
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input type="checkbox" className="w-4 h-4 mt-0.5 accent-primary-500"
+                     checked={!!settings.elevenlabs_zero_retention}
+                     onChange={(e) => updateSetting("elevenlabs_zero_retention", e.target.checked)} />
+              <span className="text-xs text-surface-600 dark:text-surface-400 leading-relaxed">
+                <b className="text-surface-800 dark:text-surface-200">Retenção zero</b> — pede ao ElevenLabs para apagar áudio e texto logo depois de processar.
+                Só funciona no plano Enterprise; em outros planos a API recusa o pedido.
+              </span>
+            </label>
+            <p className="text-xs text-amber-600 dark:text-amber-400 leading-relaxed">
+              Fora do Enterprise com retenção zero, o ElevenLabs guarda o áudio e o texto. Use com reuniões de cliente só depois da aprovação do compliance.
+            </p>
+          </div>
+        )}
       </SettingSection>
 
       {/* ── Bloco 2: Resumos com IA ── */}
@@ -1041,7 +1107,36 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
           Exemplos: ctrl+shift+p · alt+p · ctrl+alt+p
         </p>
       </SettingSection>
+
+      {/* Atalho Marcar momento */}
+      <SettingSection
+        icon={<Keyboard className="w-4 h-4 text-surface-500" />}
+        title="Marcar momento importante"
+        description="Atalho global para marcar o trecho atual da gravação. O resumo dá destaque aos momentos marcados. Salve e reinicie o app para aplicar."
+      >
+        <input
+          type="text"
+          value={settings.highlight_hotkey ?? "ctrl+shift+h"}
+          onChange={(e) => updateSetting("highlight_hotkey", e.target.value)}
+          placeholder="ctrl+shift+h"
+          className={clsx(
+            "w-full px-3 py-2.5 text-sm rounded-xl border font-mono",
+            "border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800/60 text-surface-800 dark:text-surface-200",
+            "focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent",
+            "placeholder:text-surface-300 dark:placeholder:text-surface-600"
+          )}
+        />
+      </SettingSection>
       </>)}
+
+      {activeTab === "templates" && (
+        <SummaryTemplatesEditor
+          templates={settings.summary_templates ?? []}
+          onChange={(list) => updateSetting("summary_templates", list)}
+          identifySpeakers={settings.identify_speakers ?? true}
+          onIdentifySpeakers={(v) => updateSetting("identify_speakers", v)}
+        />
+      )}
 
       {/* Toast de auto-save */}
       <div className={clsx(

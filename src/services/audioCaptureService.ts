@@ -21,8 +21,8 @@ import type {
  * Retorna void em caso de sucesso ou lança um erro descritivo.
  */
 /** Inicia a captura de áudio com o tipo de reunião selecionado (Feature 8). */
-export async function startCapture(meetingType?: MeetingType, calendarLink?: CalendarLink | null): Promise<void> {
-  await invoke("start_capture", { meetingType: meetingType ?? null, calendarLink: calendarLink ?? null });
+export async function startCapture(meetingType?: MeetingType, calendarLink?: CalendarLink | null, templateId?: string | null): Promise<void> {
+  await invoke("start_capture", { meetingType: meetingType ?? null, calendarLink: calendarLink ?? null, templateId: templateId ?? null });
 }
 
 /**

@@ -145,9 +145,12 @@ async fn transcribe_whisper_single(
 ) -> Result<TranscriptionResult, retry::TranscriptionError> {
     let client = http_client::get_long_client();
 
+    // Os modelos gpt-4o-*-transcribe só aceitam json/text (sem segments nem no_speech_prob:
+    // o filtro de alucinação fica permissivo, mas eles inventam bem menos no silêncio).
+    let response_format = if model.starts_with("gpt-") { "json" } else { "verbose_json" };
     let mut form = multipart::Form::new()
         .text("model", model.to_string())
-        .text("response_format", "verbose_json")
+        .text("response_format", response_format)
         .text("temperature", "0")
         .part(
             "file",
@@ -185,7 +188,7 @@ async fn transcribe_whisper_single(
         })?;
         let parsed: WhisperVerboseResponse = serde_json::from_str(&body)
             .map_err(|e| retry::TranscriptionError::Permanent(
-                format!("Resposta verbose_json inválida: {e} — body: {}", &body[..body.len().min(200)])
+                format!("Resposta da transcrição inválida: {e} — body: {}", body.chars().take(200).collect::<String>())
             ))?;
         Ok(TranscriptionResult::from_verbose(parsed))
     } else {
@@ -212,18 +215,24 @@ pub async fn transcribe_audio(
         .map(|r| r.text)
 }
 
-/// Versão verbose para OpenAI Whisper — retorna `TranscriptionResult` com probabilidades.
+/// Transcrição pela OpenAI com o modelo das Configurações
+/// (`gpt-4o-transcribe` por padrão; `whisper-1` continua disponível).
 pub async fn transcribe_audio_verbose(
     wav_bytes: Vec<u8>,
     api_key: &str,
     language: Option<&str>,
     prompt: Option<&str>,
 ) -> Result<TranscriptionResult> {
+    let model = crate::storage::load_settings()
+        .map(|s| s.openai_transcription_model)
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| crate::storage::DEFAULT_OPENAI_TRANSCRIPTION_MODEL.to_string());
     transcribe_whisper_compatible(
         wav_bytes,
         api_key,
         "https://api.openai.com/v1/audio/transcriptions",
-        "whisper-1",
+        &model,
         language,
         prompt,
     )

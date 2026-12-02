@@ -56,6 +56,24 @@ export interface TranscriptSegment {
   source: "mic" | "system"
   timestamp_ms: number
   text: string
+  /** Quem falou (áudio do sistema), identificado pela IA ao fim da gravação */
+  speaker?: string | null
+}
+
+/** Foto anexada à reunião (slide, quadro, documento) */
+export interface Attachment {
+  id: string;
+  file_name: string;
+  /** ms desde o início da gravação, quando anexada durante */
+  offset_ms?: number | null;
+  added_at: string;
+}
+
+/** Modelo de resumo criado pelo usuário */
+export interface SummaryTemplate {
+  id: string;
+  name: string;
+  instructions: string;
 }
 
 // ─── Resumo ───────────────────────────────────────────────────────────────────
@@ -64,6 +82,14 @@ export interface MeetingSummary {
   summary: string;
   /** Feature 9: rascunho de e-mail de follow-up */
   followup_email?: string | null;
+  /** Versão em inglês do resumo */
+  summary_en?: string | null;
+}
+
+/** Tema da reunião a partir de um instante (linha do tempo) */
+export interface Chapter {
+  start_ms: number;
+  title: string;
 }
 
 // ─── Reunião ──────────────────────────────────────────────────────────────────
@@ -94,6 +120,19 @@ export interface Meeting {
   jgrc_draft_url?: string | null;
   /** Próximos passos extraídos pela IA */
   actions?: ActionItem[] | null;
+  /** Momentos marcados como importantes (ms desde o início) */
+  highlights?: number[];
+  /** Participantes do convite */
+  participants?: string[];
+  /** Modelo de resumo do usuário (SummaryTemplate.id) */
+  template_id?: string | null;
+  attachments?: Attachment[];
+  /** Transcrição final aplicada (ex.: "elevenlabs:scribe_v2") */
+  final_pass?: string | null;
+  /** Termos da reunião usados na transcrição (fundos, cliente, contatos, participantes) */
+  vocabulary?: string[];
+  /** Temas ao longo do tempo */
+  chapters?: Chapter[];
 }
 
 export interface ActionItem {
@@ -117,6 +156,26 @@ export interface CalendarMeeting {
   client: { id: number; name: string } | null;
   attendees: { name: string | null; email: string }[];
   meeting_uuid: string | null;
+  /** Participantes da JGP/Régia (os de `attendees` são só os externos) */
+  internal_count?: number;
+  /** Todos os participantes (externos e JGP/Régia) */
+  participants?: CalendarParticipant[];
+  /** Link do Teams/Zoom/Meet */
+  join_url?: string | null;
+  location?: string | null;
+  /** Caminho no JGRC do evento registrado / do formulário de registro (relativos) */
+  event_path?: string | null;
+  register_path?: string | null;
+}
+
+export interface CalendarParticipant {
+  name: string | null;
+  email: string;
+  internal: boolean;
+  organizer: boolean;
+  optional: boolean;
+  /** accepted | declined | tentativelyAccepted | none | notResponded | organizer */
+  response: string | null;
 }
 
 /** Vínculo enviado ao start_capture para a gravação nascer ligada à reunião da agenda */
@@ -124,6 +183,8 @@ export interface CalendarLink {
   id: number;
   subject: string | null;
   client_name: string | null;
+  /** Nomes dos participantes do convite (ajudam a identificar quem falou) */
+  participants?: string[];
 }
 
 // ─── Calibração ───────────────────────────────────────────────────────────────
@@ -199,6 +260,19 @@ export interface AppSettings {
   setup_done: boolean;
   /** Perfis de calibração salvos (max 3) */
   calibration_snapshots: CalibrationSnapshot[];
+  /** Atalho global para marcar um momento importante (ex: "ctrl+shift+h") */
+  highlight_hotkey: string;
+  /** Modelos de resumo do usuário */
+  summary_templates: SummaryTemplate[];
+  /** Identificar quem falou ao fim da gravação */
+  identify_speakers: boolean;
+  /** Modelo de transcrição da OpenAI: "gpt-4o-transcribe" (padrão) ou "whisper-1" */
+  openai_transcription_model: string;
+  /** Transcrição final ao parar: "" (desligada) ou "elevenlabs" */
+  final_pass_provider: string;
+  elevenlabs_api_key: string;
+  /** Pedir para não guardar dados (só plano Enterprise do ElevenLabs) */
+  elevenlabs_zero_retention: boolean;
 }
 
 /** Dispositivo de áudio de entrada disponível no sistema */
@@ -225,7 +299,7 @@ export interface DetectedApp {
   process: string;
 }
 
-export type AppPage = 'main' | 'history' | 'settings';
+export type AppPage = 'main' | 'calendar' | 'history' | 'settings';
 export type TranscriptionStatus = 'idle' | 'capturing' | 'processing' | 'error';
 export type SummaryStatus = 'idle' | 'loading' | 'done' | 'error';
 

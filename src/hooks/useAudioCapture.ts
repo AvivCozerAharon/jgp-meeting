@@ -25,7 +25,7 @@ export interface AudioCaptureState {
 
 export interface AudioCaptureActions {
   /** Inicia a captura com o tipo de reunião selecionado (Feature 8) */
-  start: (meetingType?: MeetingType, calendarLink?: CalendarLink | null) => Promise<void>;
+  start: (meetingType?: MeetingType, calendarLink?: CalendarLink | null, templateId?: string | null) => Promise<void>;
   stop: () => Promise<string | null>;
   /** Muta/desmuta o microfone durante a gravação */
   toggleMicMute: () => Promise<void>;
@@ -114,14 +114,14 @@ export function useAudioCapture(): [AudioCaptureState, AudioCaptureActions] {
     };
   }, [isCapturing]);
 
-  const start = useCallback(async (meetingType?: MeetingType, calendarLink?: CalendarLink | null) => {
+  const start = useCallback(async (meetingType?: MeetingType, calendarLink?: CalendarLink | null, templateId?: string | null) => {
     setError(null);
     setDuration(0);
     setLastMeetingId(null);
     setMicMuted(false); // Reset mic muted ao iniciar
     setIsPaused(false);
     try {
-      await startCapture(meetingType, calendarLink);
+      await startCapture(meetingType, calendarLink, templateId);
       setIsCapturing(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

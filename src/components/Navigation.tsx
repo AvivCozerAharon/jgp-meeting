@@ -4,7 +4,7 @@
 
 import React, { useEffect, useState } from "react";
 import clsx from "clsx";
-import { Mic, History, Settings, Loader2, Check, AlertCircle } from "lucide-react";
+import { Mic, History, Settings, Loader2, Check, AlertCircle, CalendarDays } from "lucide-react";
 import type { AppPage } from "@/types";
 import { getSettings } from "@/services/storageService";
 import jgpLogo from "../assets/marca-jgp-white.png";
@@ -17,6 +17,7 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { id: "main", label: "Gravar", icon: Mic },
+  { id: "calendar", label: "Agenda", icon: CalendarDays },
   { id: "history", label: "Histórico", icon: History },
   { id: "settings", label: "Configurações", icon: Settings },
 ];

@@ -155,6 +155,7 @@ const SegmentRowInner: React.FC<SegmentRowProps> = ({
         </div>
       )}
       <div
+        data-ts={segment.timestamp_ms}
         className={clsx(
           "py-2 px-3 rounded-lg group transition-shadow duration-150",
           !isCapturing && "cursor-text hover:ring-1 hover:ring-surface-200 dark:hover:ring-surface-700",
@@ -177,7 +178,7 @@ const SegmentRowInner: React.FC<SegmentRowProps> = ({
           ) : (
             <>
               <Volume2 className="w-3 h-3 text-blue-500 dark:text-blue-400" />
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">Reunião</span>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400">{segment.speaker || "Reunião"}</span>
             </>
           )}
         </div>
