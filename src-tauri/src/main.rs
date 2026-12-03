@@ -4,6 +4,7 @@
 mod ai;
 mod audio;
 mod commands;
+mod corrections;
 mod crypto;
 mod detection;
 mod export;
@@ -72,6 +73,8 @@ fn main() {
             // Renomear + editar transcrição
             commands::update_meeting_meta,
             commands::update_meeting_segment,
+            commands::rename_meeting_speaker,
+            commands::replace_in_meeting,
             // Integração JGRC
             commands::export_to_jgrc,
             commands::jgrc_open_login,

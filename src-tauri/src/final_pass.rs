@@ -249,6 +249,11 @@ pub async fn run(meeting_id: &str) -> Result<usize, String> {
         return Ok(0);
     }
 
+    let rules = crate::corrections::parse(&settings.transcript_corrections);
+    for t in turns.iter_mut() {
+        t.text = crate::corrections::apply(&t.text, &rules);
+    }
+
     // speaker_N → nome
     let names = name_speakers(&turns, &meeting, &settings).await;
     for t in turns.iter_mut() {

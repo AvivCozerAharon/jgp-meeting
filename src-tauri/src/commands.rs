@@ -448,7 +448,8 @@ async fn process_chunk(
                 log::debug!("Mic filler descartado: {:?}", text.trim());
                 false
             } else {
-                insert_segment(session, &chunk, chunk_recv_ms, text, app)
+                let rules = crate::corrections::parse(&settings_now.transcript_corrections);
+                insert_segment(session, &chunk, chunk_recv_ms, crate::corrections::apply(&text, &rules), app)
             }
         }
         Ok(_) => {
@@ -3367,6 +3368,79 @@ pub async fn update_meeting_segment(
         return Err("Segment not found".to_string());
     }
     Ok(meeting)
+}
+
+/// Renomeia um falante do áudio do sistema em toda a reunião. `from` = None troca os
+/// trechos sem nome ("Reunião"). Se `to` já existe, os dois falantes viram um só.
+#[tauri::command]
+pub async fn rename_meeting_speaker(
+    meeting_id: String,
+    from: Option<String>,
+    to: String,
+) -> Result<Meeting, String> {
+    let to = to.trim().to_string();
+    if to.is_empty() {
+        return Err("Informe o nome.".into());
+    }
+    let from = from.filter(|f| !f.trim().is_empty());
+    storage::update_meeting(&meeting_id, move |meeting| {
+        for s in meeting.segments.iter_mut().flatten() {
+            if s.source == "system" && s.speaker == from {
+                s.speaker = Some(to.clone());
+            }
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))
+}
+
+/// Substitui um termo (palavra inteira, sem diferenciar maiúsculas) em toda a transcrição.
+/// Com `save_rule`, também guarda "from -> to" nas correções automáticas das Configurações.
+/// Devolve quantas trocas fez.
+#[tauri::command]
+pub async fn replace_in_meeting(
+    meeting_id: String,
+    from: String,
+    to: String,
+    save_rule: bool,
+) -> Result<usize, String> {
+    let from = from.trim().to_string();
+    let to = to.trim().to_string();
+    if from.is_empty() {
+        return Err("Informe o termo a substituir.".into());
+    }
+    let mut count = 0;
+    storage::update_meeting(&meeting_id, |meeting| {
+        if let Some(segs) = meeting.segments.as_mut() {
+            for s in segs.iter_mut() {
+                let (text, n) = crate::corrections::replace_word(&s.text, &from, &to);
+                if n > 0 {
+                    s.text = text;
+                    count += n;
+                }
+            }
+            meeting.transcript = join_segments(segs);
+        } else {
+            let (text, n) = crate::corrections::replace_word(&meeting.transcript, &from, &to);
+            meeting.transcript = text;
+            count = n;
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
+
+    if save_rule {
+        let mut settings = storage::load_settings().unwrap_or_default();
+        let exists = crate::corrections::parse(&settings.transcript_corrections)
+            .iter()
+            .any(|(f, _)| f.eq_ignore_ascii_case(&from));
+        if !exists {
+            if !settings.transcript_corrections.trim().is_empty() {
+                settings.transcript_corrections = format!("{}\n", settings.transcript_corrections.trim_end());
+            }
+            settings.transcript_corrections.push_str(&format!("{from} -> {to}"));
+            storage::save_settings(&settings).map_err(|e| format!("Erro ao salvar a correção: {e}"))?;
+        }
+    }
+    Ok(count)
 }
 
 // ─── Comandos: Tags ──────────────────────────────────────────────────────────

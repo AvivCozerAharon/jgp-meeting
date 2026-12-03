@@ -149,6 +149,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
     system_gain_max: 3,
     whisper_prompt: "",
     whisper_glossary: "",
+    transcript_corrections: "",
     jgrc_url: "",
     jgrc_token: "",
     jgrc_event_type_id: "",
@@ -626,6 +627,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
           placeholder="Ex: JGP, Vorcaro, CDI, gestora de fundos, benchmark"
           className={clsx(
             "w-full px-3 py-2 text-sm rounded-xl border resize-none",
+            "border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800/60 text-surface-800 dark:text-surface-200",
+            "focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent",
+            "placeholder:text-surface-400 dark:placeholder:text-surface-600",
+            "transition-all"
+          )}
+        />
+      </SettingSection>
+
+      {/* Correções automáticas */}
+      <SettingSection
+        icon={<BookOpen className="w-4 h-4 text-surface-500" />}
+        title={
+          <div className="flex items-center gap-1.5">
+            <span>Correções Automáticas</span>
+            <Tooltip content="Uma por linha, no formato 'errado -> certo'. Troca a palavra inteira, sem diferenciar maiúsculas, em toda transcrição nova (ao vivo e final). Também dá para criar pela busca da transcrição, em 'Substituir'." />
+          </div>
+        }
+        description=""
+      >
+        <textarea
+          value={settings.transcript_corrections ?? ""}
+          onChange={(e) => updateSetting("transcript_corrections", e.target.value)}
+          rows={3}
+          placeholder={"fidique -> FIDC\nregia -> Régia"}
+          className={clsx(
+            "w-full px-3 py-2 text-sm font-mono rounded-xl border resize-y",
             "border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800/60 text-surface-800 dark:text-surface-200",
             "focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent",
             "placeholder:text-surface-400 dark:placeholder:text-surface-600",

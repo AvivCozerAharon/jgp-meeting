@@ -247,6 +247,8 @@ export interface AppSettings {
   /** Prompt de contexto para o Whisper (melhora transcrição) */
   whisper_prompt: string;
   whisper_glossary: string;
+  /** Correções automáticas, uma por linha: "errado -> certo" */
+  transcript_corrections: string;
   /** Tema da interface: "dark", "light" ou "system" */
   theme: 'dark' | 'light' | 'system';
   // ─── Integração JGRC ──────────────────────────────────────────────────────

@@ -338,6 +338,11 @@ pub struct AppSettings {
     #[serde(default)]
     pub whisper_glossary: String,
 
+    /// Correções automáticas aplicadas ao texto transcrito, uma por linha:
+    /// "errado -> certo" (palavra inteira, sem diferenciar maiúsculas). Ex: "fidique -> FIDC"
+    #[serde(default)]
+    pub transcript_corrections: String,
+
     /// Padrões (substring, case-insensitive) que indicam hallucination do Whisper.
     /// Se qualquer padrão aparecer no texto transcrito, o segmento é descartado.
     /// Default inclui padrões comuns em PT-BR e EN (ex: "se inscreva", "thanks for watching").
@@ -546,6 +551,7 @@ impl AppSettings {
                 yield, carry, valuation, follow-on, IPO, CVM, B3"
                 .to_string(),
             whisper_glossary: "JGP, Régia, André Jakuski, FIP, CDI, IPCA, IBOV, Ibovespa, JGP Strategy, JGP Credit, JGP Hedge, benchmark, alocação, gestora, fundo multimercado, renda fixa, renda variável, B3, CVM, Selic, IRR, NAV, drawdown, volatilidade, follow-on, debenture, LCI, LCA".to_string(),
+            transcript_corrections: String::new(),
             hallucination_patterns: default_hallucination_patterns(),
             theme: "dark".to_string(),
             jgrc_url: String::new(),

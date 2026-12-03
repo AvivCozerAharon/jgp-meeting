@@ -653,6 +653,8 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
               meetingId={meeting.id}
               isCapturing={false}
               processingSource={null}
+              participants={meeting.participants}
+              onChanged={onReload}
               className="flex-1 min-h-0"
             />
           )}
