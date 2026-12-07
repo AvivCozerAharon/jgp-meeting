@@ -19,6 +19,7 @@ tauri = { version = "2", features = ["devtools", "tray-icon"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
 
 # Serialização
 serde = { version = "1.0", features = ["derive"] }
@@ -43,6 +44,8 @@ hound = "3.5"
 
 # Base64 para Google Cloud Speech-to-Text
 base64 = "0.22"
+# PKCE (S256) do login OAuth do Plaud
+sha2 = "0.10"
 
 # Utilitários de sistema
 sysinfo = "0.30"   # Feature 12: Detecção de apps de reunião por processo

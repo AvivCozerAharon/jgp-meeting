@@ -30,7 +30,9 @@ import {
   Loader2,
   Zap,
   Minimize2,
+  Smartphone,
 } from "lucide-react";
+import { ExternalSourcesSettings } from "./ExternalSourcesSettings";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, AudioDevice, MeetingType, CalibrationSnapshot } from "@/types";
 import { useTheme } from "@/hooks/useTheme";
@@ -716,6 +718,66 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
             {settings.auto_summary ? "Ativado" : "Desativado"}
           </span>
         </label>
+      </SettingSection>
+
+      {/* Gravações de fora do app: celular (pasta vigiada) e Plaud */}
+      <SettingSection
+        icon={<Smartphone className="w-4 h-4 text-surface-500" />}
+        title="Gravações de fora do app"
+        description="Reuniões presenciais gravadas no celular ou no Plaud entram sozinhas no Histórico."
+      >
+        <ExternalSourcesSettings settings={settings} updateSetting={updateSetting} />
+      </SettingSection>
+
+      {/* Fim da reunião automático */}
+      <SettingSection
+        icon={<Clock className="w-4 h-4 text-surface-500" />}
+        title="Detectar o fim da reunião"
+        description="Durante a gravação, se ninguém falar (nem na chamada, nem no microfone) pelo tempo escolhido, o app pergunta se a reunião acabou — notificação do Windows, aviso na tela e no controle flutuante. Gravação vinculada à agenda também avisa quando passa 5 min do horário de fim. Fora do registro não conta como silêncio."
+      >
+        <div className="flex flex-col gap-3">
+          <label className="flex items-center gap-3 cursor-pointer">
+            <div
+              onClick={() => updateSetting("auto_end_detection", !(settings.auto_end_detection ?? true))}
+              className={clsx(
+                "relative w-10 h-5 rounded-full transition-colors duration-200 cursor-pointer",
+                (settings.auto_end_detection ?? true) ? "bg-primary-500" : "bg-surface-200 dark:bg-surface-600"
+              )}
+            >
+              <span className={clsx(
+                "absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full shadow transition-transform duration-200",
+                (settings.auto_end_detection ?? true) ? "translate-x-5" : "translate-x-0"
+              )} />
+            </div>
+            <span className="text-sm text-surface-700 dark:text-surface-300">
+              {(settings.auto_end_detection ?? true) ? "Ativado" : "Desativado"}
+            </span>
+          </label>
+          {(settings.auto_end_detection ?? true) && (
+            <>
+              <div className="flex items-center gap-2 text-sm text-surface-700 dark:text-surface-300">
+                Perguntar depois de
+                <select
+                  className="input-base !w-auto !py-1 !text-sm"
+                  value={settings.end_silence_minutes ?? 3}
+                  onChange={(e) => updateSetting("end_silence_minutes", Number(e.target.value))}
+                >
+                  {[2, 3, 5, 10, 15].map((m) => <option key={m} value={m}>{m} min</option>)}
+                </select>
+                sem fala
+              </div>
+              <label className="flex items-center gap-2 text-sm text-surface-700 dark:text-surface-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="accent-primary-500"
+                  checked={settings.auto_stop_on_silence ?? true}
+                  onChange={(e) => updateSetting("auto_stop_on_silence", e.target.checked)}
+                />
+                Se ninguém responder em 2 min, parar e finalizar sozinho
+              </label>
+            </>
+          )}
+        </div>
       </SettingSection>
 
       {/* Bandeja do Windows */}

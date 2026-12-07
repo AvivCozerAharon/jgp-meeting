@@ -4,7 +4,10 @@
 mod ai;
 mod audio;
 mod commands;
+mod auto_end;
 mod corrections;
+mod inbox;
+mod plaud;
 mod knowledge;
 mod memory;
 mod crypto;
@@ -34,6 +37,7 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
         .manage(updater::PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
@@ -79,6 +83,16 @@ fn main() {
             commands::rename_meeting_speaker,
             commands::replace_in_meeting,
             commands::delete_meeting_segments,
+            auto_end::keep_recording,
+            // Gravações de fora: pasta vigiada e Plaud
+            inbox::inbox_default_folder,
+            inbox::inbox_scan_now,
+            inbox::inbox_open_folder,
+            inbox::pick_folder,
+            plaud::plaud_status,
+            plaud::plaud_connect,
+            plaud::plaud_disconnect,
+            plaud::plaud_sync_now,
             commands::pick_audio_file,
             commands::import_audio_file,
             // Perguntas (todas as reuniões / ao vivo), mapa, memória e receitas
@@ -163,6 +177,10 @@ fn main() {
 
             // Atualização automática em segundo plano (ver updater.rs)
             updater::spawn(app.handle().clone());
+
+            // Gravações de fora do app: pasta vigiada (1 min) e Plaud (10 min)
+            inbox::spawn(app.handle().clone());
+            plaud::spawn(app.handle().clone());
 
             Ok(())
         })

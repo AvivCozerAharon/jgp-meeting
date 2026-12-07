@@ -137,6 +137,17 @@ pub struct AudioCaptureState {
     pub is_paused: AtomicBool,
     /// Set by the mic thread when 2-second calibration completes.
     pub calibration_result: parking_lot::Mutex<Option<CalibrationResult>>,
+    /// Último instante (epoch ms) com som acima do limiar de silêncio, por fonte.
+    /// O nível (current_level) congela quando o Windows para de mandar áudio; isto não.
+    pub last_system_voice_ms: std::sync::atomic::AtomicU64,
+    pub last_mic_voice_ms: std::sync::atomic::AtomicU64,
+}
+
+pub fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl AudioCaptureState {
@@ -149,6 +160,8 @@ impl AudioCaptureState {
             mic_muted: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             calibration_result: parking_lot::Mutex::new(None),
+            last_system_voice_ms: std::sync::atomic::AtomicU64::new(0),
+            last_mic_voice_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -569,6 +582,9 @@ pub fn start_capture(
                             let mut pk = state_mic.mic_peak.lock();
                             *pk = peak;
                         }
+                        if rms >= mic_silence && !state_mic.is_mic_muted() {
+                            state_mic.last_mic_voice_ms.store(epoch_ms(), Ordering::Relaxed);
+                        }
 
                         // Envia ao chunker — produz chunk em pausas naturais ou no max.
                         push_result = mic_chunker.push(&samples);
@@ -810,6 +826,9 @@ pub fn start_capture(
                                     {
                                         let mut lvl = state.current_level.lock();
                                         *lvl = (*lvl * 0.7 + rms * 0.3).min(1.0);
+                                    }
+                                    if rms >= sys_silence {
+                                        state.last_system_voice_ms.store(epoch_ms(), Ordering::Relaxed);
                                     }
 
                                     // SmartChunker: detecta pausas naturais para cortar chunks

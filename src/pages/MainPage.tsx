@@ -8,7 +8,7 @@ import React, { useState, useCallback, useEffect } from "react";
 import clsx from "clsx";
 import {
   Mic, MicOff, AlertCircle, X, Volume2, Play, Square, CalendarDays, History, Link2, Sparkles, Check,
-  Bookmark, Image as ImageIcon, EyeOff,
+  Bookmark, Image as ImageIcon, EyeOff, Clock,
 } from "lucide-react";
 import { PhotoStrip } from "@/components/PhotoStrip";
 import { LiveAskCard } from "@/components/LiveAskCard";
@@ -61,6 +61,11 @@ function formatDuration(s: number): string {
   const m = Math.floor(s / 60).toString().padStart(2, "0");
   const sec = Math.floor(s % 60).toString().padStart(2, "0");
   return `${m}:${sec}`;
+}
+
+function fmtCountdown(ms: number): string {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 function hhmm(iso: string | null | undefined): string {
@@ -205,6 +210,44 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isCapturing, captureActions]);
 
+  // Fim da reunião detectado (silêncio / horário da agenda): aviso com contagem e, no
+  // silêncio sem resposta, o backend pede para parar.
+  const [endNotice, setEndNotice] = useState<{ reason: "silence" | "calendar"; deadline: number | null; endsAt?: string } | null>(null);
+  const [tickNow, setNow] = useState(Date.now());
+  useEffect(() => {
+    const subs = [
+      listen<{ reason: "silence" | "calendar"; stop_in_secs: number | null; ends_at?: string }>("meeting-end-suspected", (e) => {
+        setEndNotice({
+          reason: e.payload.reason,
+          deadline: e.payload.stop_in_secs ? Date.now() + e.payload.stop_in_secs * 1000 : null,
+          endsAt: e.payload.ends_at,
+        });
+      }),
+      listen("meeting-end-cleared", () => setEndNotice(null)),
+    ];
+    return () => { subs.forEach((p) => p.then((fn) => fn()).catch(() => {})); };
+  }, []);
+  useEffect(() => {
+    if (!endNotice?.deadline) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [endNotice]);
+  useEffect(() => {
+    if (!isCapturing) setEndNotice(null);
+  }, [isCapturing]);
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<string>("request-stop-recording", () => {
+      if (isCapturing) handleStop();
+    }).then((fn) => { unlisten = fn; }).catch(console.error);
+    return () => { unlisten?.(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCapturing]);
+  const keepRecording = () => {
+    setEndNotice(null);
+    invoke("keep_recording").catch(console.error);
+  };
+
   // Parou (qualquer origem): abre "Finalizando" se a reunião foi salva
   const lastDuration = React.useRef(0);
   lastDuration.current = duration || lastDuration.current;
@@ -322,6 +365,22 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
                   {isPaused ? "Fora do registro" : processingSource ? "Transcrevendo…" : "Ouvindo"}
                 </span>
               </div>
+              {endNotice && (
+                <div className="flex items-center gap-3 px-5 py-2.5 text-[13px] bg-blue-500/10 text-blue-800 dark:text-blue-300 border-b border-blue-500/20">
+                  <Clock className="w-4 h-4 flex-shrink-0" />
+                  <span className="flex-1">
+                    {endNotice.reason === "silence"
+                      ? endNotice.deadline
+                        ? <>Ninguém fala há alguns minutos — a reunião acabou? Paro sozinho em <b className="font-mono">{fmtCountdown(endNotice.deadline - tickNow)}</b>.</>
+                        : <>Ninguém fala há alguns minutos — a reunião acabou?</>
+                      : <>A reunião da agenda terminava às <b>{hhmm(endNotice.endsAt)}</b>. Já acabou?</>}
+                  </span>
+                  <button className="btn btn-sm" onClick={keepRecording}>Continuar gravando</button>
+                  <button className="btn btn-sm btn-danger" onClick={() => { setEndNotice(null); handleStop(); }}>
+                    <Square className="w-3.5 h-3.5" /> Parar agora
+                  </button>
+                </div>
+              )}
               {isPaused && (
                 <div className="flex items-center gap-2 px-5 py-2 text-[12.5px] bg-amber-500/10 text-amber-700 dark:text-amber-400 border-b border-amber-500/20">
                   <EyeOff className="w-3.5 h-3.5" />

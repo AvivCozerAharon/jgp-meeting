@@ -57,5 +57,11 @@ export async function openJoinUrl(url: string): Promise<void> {
 export function toCalendarLink(meeting: CalendarMeeting): CalendarLink {
   const people = meeting.participants?.map((p) => p.name || p.email)
     ?? meeting.attendees.map((a) => a.name || a.email);
-  return { id: meeting.id, subject: meeting.subject, client_name: meeting.client?.name ?? null, participants: people };
+  return {
+    id: meeting.id,
+    subject: meeting.subject,
+    client_name: meeting.client?.name ?? null,
+    participants: people,
+    ends_at: meeting.ends_at ? new Date(meeting.ends_at).toISOString() : null,
+  };
 }

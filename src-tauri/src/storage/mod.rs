@@ -289,6 +289,24 @@ pub struct AppSettings {
     #[serde(default)]
     pub auto_summary: bool,
 
+    /// Detecta o fim da reunião (silêncio prolongado / horário da agenda) e avisa
+    #[serde(default = "default_true")]
+    pub auto_end_detection: bool,
+
+    /// Minutos sem fala (chamada e microfone) para considerar que a reunião acabou
+    #[serde(default = "default_end_silence_minutes")]
+    pub end_silence_minutes: u32,
+
+    /// Depois do aviso de silêncio, para e finaliza sozinho se ninguém responder
+    #[serde(default = "default_true")]
+    pub auto_stop_on_silence: bool,
+
+    /// Pasta vigiada: áudios que chegam nela (ex.: OneDrive, do celular) viram reuniões
+    #[serde(default)]
+    pub inbox_enabled: bool,
+    #[serde(default)]
+    pub inbox_folder: String,
+
     /// Fechar a janela deixa o app na bandeja do Windows (em vez de encerrar)
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -468,6 +486,10 @@ fn default_mic_gain() -> f32 {
     4.0
 }
 
+fn default_end_silence_minutes() -> u32 {
+    3
+}
+
 fn default_system_gain() -> f32 {
     3.0
 }
@@ -551,6 +573,11 @@ impl AppSettings {
             auto_summary: false,
             memory_suggestions: true,
             close_to_tray: true,
+            inbox_enabled: false,
+            inbox_folder: String::new(),
+            auto_end_detection: true,
+            end_silence_minutes: default_end_silence_minutes(),
+            auto_stop_on_silence: true,
             selected_microphone: String::new(),
             mic_auto_gain: true,
             mic_gain_max: 4.0,

@@ -104,7 +104,12 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId, focusT
         setImporting({ id: meeting_id, stage });
       }
     });
-    return () => { p.then((fn) => fn()).catch(() => {}); };
+    // Gravações que chegam sozinhas (Plaud, pasta vigiada): só atualiza a lista
+    const others = [listen("plaud-synced", () => actions.refresh()), listen("inbox-imported", () => actions.refresh())];
+    return () => {
+      p.then((fn) => fn()).catch(() => {});
+      others.forEach((o) => o.then((fn) => fn()).catch(() => {}));
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const handleImport = async () => {
@@ -702,9 +707,15 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
               )}
               <span className="flex-1" />
               {meeting.final_pass && (
-                <span className="tag tag-green" title="Transcrição refeita ao final, com separação das pessoas pela voz">
-                  <Check className="w-3 h-3" /> Transcrição final · ElevenLabs
-                </span>
+                meeting.final_pass === "plaud" ? (
+                  <span className="tag tag-green" title="Gravada no Plaud; transcrição e falantes vindos do Plaud">
+                    <Check className="w-3 h-3" /> Plaud
+                  </span>
+                ) : (
+                  <span className="tag tag-green" title="Transcrição refeita ao final, com separação das pessoas pela voz">
+                    <Check className="w-3 h-3" /> Transcrição final · ElevenLabs
+                  </span>
+                )
               )}
               {!meeting.final_pass && finalAudio && (
                 <button className="btn btn-sm btn-accent" disabled={speakersBusy} onClick={runRetryFinalPass}

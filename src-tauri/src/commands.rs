@@ -839,6 +839,11 @@ pub async fn start_capture(
     let mut meeting = Meeting::new();
     meeting.meeting_type = meeting_type.or(Some(settings.default_meeting_type.clone()));
     meeting.template_id = template_id.filter(|id| settings.summary_templates.iter().any(|t| &t.id == id));
+    let calendar_end = calendar_link
+        .as_ref()
+        .and_then(|l| l.ends_at.as_deref())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc));
     // Gravação iniciada a partir da agenda do Outlook: já nasce vinculada à reunião
     if let Some(link) = calendar_link {
         meeting.calendar_meeting_id = Some(link.id);
@@ -1042,6 +1047,9 @@ pub async fn start_capture(
         run_calendar_draft(&app_clone, &meeting_id).await;
         log::info!("Worker de transcrição encerrado ({meeting_id})");
     });
+
+    // Fim da reunião: silêncio prolongado / horário da agenda → avisa e, se preciso, para
+    crate::auto_end::spawn(app.clone(), Arc::clone(&session), calendar_end);
 
     // Task de nível de áudio periódico (10 Hz é suficiente para os medidores)
     let app_level = app.clone();
@@ -2834,6 +2842,9 @@ pub struct CalendarLink {
     /// Nomes dos participantes do convite (ajudam a identificar quem falou)
     #[serde(default)]
     pub participants: Vec<String>,
+    /// Fim marcado na agenda (ISO 8601) — avisa se a gravação passar muito disso
+    #[serde(default)]
+    pub ends_at: Option<String>,
 }
 
 /// (url base, cookie) da sessão JGRC salva no login pela WebView.
@@ -3356,6 +3367,65 @@ pub async fn pick_audio_file(app: AppHandle) -> Result<Option<String>, String> {
 /// Devolve o id da reunião; o progresso vem pelo evento "import-progress".
 #[tauri::command]
 pub async fn import_audio_file(app: AppHandle, path: String, title: Option<String>) -> Result<String, String> {
+    import_audio_core(app, path, title).await
+}
+
+/// Liga uma gravação feita fora do app à reunião da agenda (JGRC) do mesmo horário:
+/// a reunião que estava acontecendo quando a gravação começou (com 15 min de folga).
+/// Devolve true se vinculou. Sem sessão no JGRC ou sem reunião no horário: não faz nada.
+pub async fn auto_link_calendar(meeting_id: &str) -> bool {
+    let Ok(meeting) = storage::load_meeting(meeting_id) else { return false };
+    if meeting.calendar_meeting_id.is_some() {
+        return true;
+    }
+    let start = meeting.started_at;
+    let from = (start - chrono::Duration::hours(4)).to_rfc3339();
+    let to = (start + chrono::Duration::hours(2)).to_rfc3339();
+    let Ok(json) = jgrc_my_meetings(Some(false), Some(from), Some(to), Some(true)).await else { return false };
+    let parse = |v: &serde_json::Value| v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc));
+    let slack = chrono::Duration::minutes(15);
+    let best = json["meetings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let s = parse(&m["starts_at"])?;
+            let e = parse(&m["ends_at"]).unwrap_or(s + chrono::Duration::hours(1));
+            (start >= s - slack && start <= e).then(|| ((start - s).num_seconds().abs(), m.clone()))
+        })
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, m)| m);
+    let Some(cal) = best else { return false };
+    let Some(cal_id) = cal["id"].as_i64() else { return false };
+    let names = |key: &str| -> Vec<String> {
+        cal[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["name"].as_str().or(p["email"].as_str()).map(String::from))
+            .collect()
+    };
+    let mut participants = names("participants");
+    if participants.is_empty() {
+        participants = names("attendees");
+    }
+    let subject = cal["subject"].as_str().map(String::from).filter(|s| !s.trim().is_empty());
+    let client = cal["client"]["name"].as_str().map(String::from);
+    storage::update_meeting(meeting_id, move |m| {
+        m.calendar_meeting_id = Some(cal_id);
+        m.client_name = client;
+        if !participants.is_empty() {
+            m.participants = participants;
+        }
+        if let Some(s) = subject {
+            m.title = s;
+        }
+    })
+    .is_ok()
+}
+
+/// Importa um áudio (botão, pasta vigiada): copia, cria a reunião e processa em segundo plano.
+pub async fn import_audio_core(app: AppHandle, path: String, title: Option<String>) -> Result<String, String> {
     let settings = storage::load_settings().unwrap_or_default();
     if settings.elevenlabs_api_key.trim().is_empty() {
         return Err("Configure a chave do ElevenLabs (Configurações → Transcrição final) para importar áudio.".into());
@@ -3396,14 +3466,28 @@ pub async fn import_audio_file(app: AppHandle, path: String, title: Option<Strin
         match final_pass::run(&id2).await {
             Ok(0) => emit("error", Some("Nenhuma fala encontrada no áudio.".into())),
             Ok(_) => {
+                // O arquivo é salvo ao terminar de gravar: início ≈ data do arquivo − duração
+                let _ = storage::update_meeting(&id2, |m| {
+                    if let Some(end) = m.ended_at {
+                        m.started_at = end - chrono::Duration::seconds(m.duration_secs as i64);
+                    }
+                });
+                auto_link_calendar(&id2).await;
                 emit("summarizing", None);
                 run_auto_summary(&app2, &id2, true).await;
+                run_calendar_draft(&app2, &id2).await;
                 emit("done", None);
             }
             Err(e) => emit("error", Some(e)),
         }
     });
     Ok(id)
+}
+
+/// Resumo forçado (gravações vindas de fora: pasta vigiada, Plaud).
+pub async fn summarize_and_draft(app: &AppHandle, meeting_id: &str) {
+    run_auto_summary(app, meeting_id, true).await;
+    run_calendar_draft(app, meeting_id).await;
 }
 
 /// Apaga trechos da transcrição ("fora do registro" depois da reunião).

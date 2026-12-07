@@ -90,10 +90,29 @@ export const ComplianceOverlay = () => {
     }
   }, []);
 
+  // Fim da reunião detectado: pergunta + contagem até parar sozinho
+  const [endNotice, setEndNotice] = useState<{ reason: string; deadline: number | null } | null>(null);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const unsubs = [
+      listen<{ reason: string; stop_in_secs: number | null }>("meeting-end-suspected", (e) =>
+        setEndNotice({ reason: e.payload.reason, deadline: e.payload.stop_in_secs ? Date.now() + e.payload.stop_in_secs * 1000 : null })),
+      listen("meeting-end-cleared", () => setEndNotice(null)),
+    ];
+    return () => { unsubs.forEach((p) => p.then((fn) => fn())); };
+  }, []);
+  useEffect(() => {
+    if (!endNotice?.deadline) return;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [endNotice]);
+  const remaining = endNotice?.deadline ? Math.max(0, Math.ceil((endNotice.deadline - now) / 1000)) : null;
+
   const accentColor = isPaused ? "#f59e0b" : "#ef4444";
   const accentDim   = isPaused ? "rgba(245,158,11,0.18)" : "rgba(239,68,68,0.18)";
 
   return (
+    <div style={{ display: "flex", flexDirection: "column" }}>
     <div
       style={{
         margin: 10,
@@ -198,7 +217,7 @@ export const ComplianceOverlay = () => {
         <button
           className="ctrl-btn"
           onClick={handlePause}
-          title={isPaused ? "Retomar gravação" : "Pausar gravação"}
+          title={isPaused ? "Retomar gravação" : "Fora do registro (pausa gravação e transcrição)"}
         >
           {isPaused
             ? <Play size={12} strokeWidth={2} />
@@ -213,6 +232,47 @@ export const ComplianceOverlay = () => {
           <Square size={10} strokeWidth={0} fill="currentColor" />
         </button>
       </div>
+    </div>
+    {endNotice && (
+      <div
+        style={{
+          margin: "0 10px 10px",
+          padding: "8px 12px",
+          borderRadius: 14,
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          background: "rgba(22, 22, 24, 0.92)",
+          border: "1px solid rgba(96,165,250,0.35)",
+          boxShadow: "0 4px 24px rgba(0,0,0,0.35)",
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 11.5,
+          color: "rgba(255,255,255,0.88)",
+        }}
+      >
+        <span style={{ flex: 1, lineHeight: 1.3 }}>
+          {endNotice.reason === "calendar" ? "Passou do horário da reunião. Acabou?" : "Reunião acabou?"}
+          {remaining !== null && (
+            <> Paro em <b style={{ fontFamily: "monospace" }}>{Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}</b></>
+          )}
+        </span>
+        <button
+          className="ctrl-btn"
+          style={{ width: "auto", padding: "0 8px", fontSize: 11 }}
+          onClick={() => { setEndNotice(null); invoke("keep_recording").catch(() => {}); }}
+          title="Continuar gravando (não pergunta de novo por 10 min)"
+        >
+          Continuar
+        </button>
+        <button
+          className="ctrl-btn danger"
+          style={{ width: "auto", padding: "0 8px", fontSize: 11 }}
+          onClick={handleStop}
+        >
+          Parar
+        </button>
+      </div>
+    )}
     </div>
   );
 };

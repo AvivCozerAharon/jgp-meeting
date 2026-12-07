@@ -187,6 +187,8 @@ export interface CalendarLink {
   client_name: string | null;
   /** Nomes dos participantes do convite (ajudam a identificar quem falou) */
   participants?: string[];
+  /** Fim marcado na agenda (ISO) — avisa se a gravação passar muito disso */
+  ends_at?: string | null;
 }
 
 // ─── Calibração ───────────────────────────────────────────────────────────────
@@ -255,6 +257,15 @@ export interface AppSettings {
   memory_suggestions?: boolean;
   /** Fechar a janela deixa o app na bandeja do Windows */
   close_to_tray?: boolean;
+  /** Pasta vigiada: áudios que chegam nela viram reuniões */
+  inbox_enabled?: boolean;
+  inbox_folder?: string;
+  /** Detecta o fim da reunião (silêncio / horário da agenda) e avisa */
+  auto_end_detection?: boolean;
+  /** Minutos sem fala para considerar que a reunião acabou */
+  end_silence_minutes?: number;
+  /** Depois do aviso de silêncio, para sozinho se ninguém responder */
+  auto_stop_on_silence?: boolean;
   /** Tema da interface: "dark", "light" ou "system" */
   theme: 'dark' | 'light' | 'system';
   // ─── Integração JGRC ──────────────────────────────────────────────────────
