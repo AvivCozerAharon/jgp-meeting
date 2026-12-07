@@ -29,6 +29,7 @@ import {
   SlidersHorizontal,
   Loader2,
   Zap,
+  Minimize2,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, AudioDevice, MeetingType, CalibrationSnapshot } from "@/types";
@@ -713,6 +714,33 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
           </div>
           <span className="text-sm text-surface-700 dark:text-surface-300">
             {settings.auto_summary ? "Ativado" : "Desativado"}
+          </span>
+        </label>
+      </SettingSection>
+
+      {/* Bandeja do Windows */}
+      <SettingSection
+        icon={<Minimize2 className="w-4 h-4 text-surface-500" />}
+        title="Continuar na bandeja ao fechar"
+        description="Fechar a janela (X) deixa o JGP Meeting rodando na bandeja do Windows (setinha ^ perto do relógio), inclusive gravando. Clique no ícone para abrir; o menu do ícone para, entra em fora do registro e marca momento. Para sair de vez: menu do ícone → Sair."
+      >
+        <label className="flex items-center gap-3 cursor-pointer">
+          <div
+            onClick={() => updateSetting("close_to_tray", !(settings.close_to_tray ?? true))}
+            className={clsx(
+              "relative w-10 h-5 rounded-full transition-colors duration-200 cursor-pointer",
+              (settings.close_to_tray ?? true) ? "bg-primary-500" : "bg-surface-200 dark:bg-surface-600"
+            )}
+          >
+            <span
+              className={clsx(
+                "absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full shadow transition-transform duration-200",
+                (settings.close_to_tray ?? true) ? "translate-x-5" : "translate-x-0"
+              )}
+            />
+          </div>
+          <span className="text-sm text-surface-700 dark:text-surface-300">
+            {(settings.close_to_tray ?? true) ? "Ativado" : "Desativado (fechar encerra o app)"}
           </span>
         </label>
       </SettingSection>

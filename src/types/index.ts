@@ -133,6 +133,8 @@ export interface Meeting {
   vocabulary?: string[];
   /** Temas ao longo do tempo */
   chapters?: Chapter[];
+  /** Mapa da reunião (one-pager visual) — formato em services/knowledgeService MeetingVisual */
+  visual?: import("@/services/knowledgeService").MeetingVisual | null;
 }
 
 export interface ActionItem {
@@ -249,6 +251,10 @@ export interface AppSettings {
   whisper_glossary: string;
   /** Correções automáticas, uma por linha: "errado -> certo" */
   transcript_corrections: string;
+  /** Depois do resumo, a IA sugere fatos para a Memória */
+  memory_suggestions?: boolean;
+  /** Fechar a janela deixa o app na bandeja do Windows */
+  close_to_tray?: boolean;
   /** Tema da interface: "dark", "light" ou "system" */
   theme: 'dark' | 'light' | 'system';
   // ─── Integração JGRC ──────────────────────────────────────────────────────
@@ -301,7 +307,7 @@ export interface DetectedApp {
   process: string;
 }
 
-export type AppPage = 'main' | 'calendar' | 'history' | 'settings';
+export type AppPage = 'main' | 'calendar' | 'history' | 'ask' | 'memory' | 'settings';
 export type TranscriptionStatus = 'idle' | 'capturing' | 'processing' | 'error';
 export type SummaryStatus = 'idle' | 'loading' | 'done' | 'error';
 

@@ -176,6 +176,9 @@ pub struct Meeting {
     /// Temas da reunião ao longo do tempo (linha do tempo do Histórico)
     #[serde(default)]
     pub chapters: Vec<crate::ai::Chapter>,
+    /// Mapa da reunião (one-pager visual gerado pela IA; formato em ai::generate_visual)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<serde_json::Value>,
 }
 
 impl Meeting {
@@ -204,6 +207,7 @@ impl Meeting {
             final_pass: None,
             vocabulary: Vec::new(),
             chapters: Vec::new(),
+            visual: None,
         }
     }
 }
@@ -284,6 +288,14 @@ pub struct AppSettings {
     /// Feature 15: gerar resumo automaticamente ao parar a gravação
     #[serde(default)]
     pub auto_summary: bool,
+
+    /// Fechar a janela deixa o app na bandeja do Windows (em vez de encerrar)
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+
+    /// Depois do resumo, a IA sugere fatos para a Memória (aguardam aprovação)
+    #[serde(default = "default_true")]
+    pub memory_suggestions: bool,
 
     /// Microfone selecionado pelo usuário (ID WASAPI).
     /// String vazia = microfone padrão do sistema.
@@ -537,6 +549,8 @@ impl AppSettings {
             mute_mic_hotkey: "ctrl+shift+m".to_string(),
             pause_hotkey: "ctrl+shift+p".to_string(),
             auto_summary: false,
+            memory_suggestions: true,
+            close_to_tray: true,
             selected_microphone: String::new(),
             mic_auto_gain: true,
             mic_gain_max: 4.0,
@@ -586,7 +600,7 @@ impl AppSettings {
 /// - Queda de energia após retorno → conteúdo está no disco físico, não só em cache.
 /// - `rename` é atômico em NTFS e POSIX: o arquivo final nunca aparece parcialmente
 ///   escrito para outro leitor.
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp_os = path.as_os_str().to_owned();
     tmp_os.push(".tmp");
     let tmp: PathBuf = tmp_os.into();

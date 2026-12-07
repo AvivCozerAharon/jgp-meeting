@@ -478,6 +478,8 @@ pub struct SummaryExtras {
     pub images: Vec<String>,
     /// Termos da reunião (fundos, cliente, contatos) para grafar certo no resumo
     pub vocabulary: Vec<String>,
+    /// Bloco de memória (memory::prompt_block) — fatos confirmados pelo usuário
+    pub memory: String,
 }
 
 /// Gera um resumo estruturado da reunião usando o template adequado ao tipo.
@@ -589,6 +591,7 @@ pub async fn generate_summary_ex(
         );
         system.push_str(&extras.highlights.join("\n"));
     }
+    system.push_str(&extras.memory);
     if !extras.images.is_empty() {
         system.push_str(
             "\n\nFOTOS: junto da transcrição vêm fotos tiradas na reunião (slides, quadro, documentos). \
@@ -682,8 +685,9 @@ pub async fn generate_followup_email(
     api_key: &str,
     model: &str,
     endpoint: &str,
+    memory: &str,
 ) -> Result<String> {
-    let system = r#"Você é um assistente especializado em comunicação profissional.
+    let system = format!("{}{memory}", r#"Você é um assistente especializado em comunicação profissional.
 Gere um e-mail de follow-up em português do Brasil, profissional e conciso.
 
 Responda em JSON com este formato:
@@ -696,14 +700,14 @@ O e-mail deve:
 - Ser profissional e amigável
 - Listar as decisões tomadas de forma clara
 - Listar as tarefas com responsáveis
-- Terminar com próximos passos ou call-to-action"#;
+- Terminar com próximos passos ou call-to-action"#);
 
     let user = format!(
         "Resumo da reunião:\n{}\n\nGere o e-mail de follow-up.",
         summary.summary
     );
 
-    let content = call_gpt(system, &user, api_key, model, 1000, endpoint).await?;
+    let content = call_gpt(&system, &user, api_key, model, 1000, endpoint).await?;
 
     #[derive(Deserialize)]
     struct EmailResp {
@@ -770,29 +774,166 @@ Regras:
 }
 
 // ─── Feature 29: Perguntas à transcrição ─────────────────────────────────────
+// (ask_meeting / answer_across_meetings / search_terms, acima)
 
-/// Responde uma pergunta sobre o conteúdo da transcrição usando GPT.
-pub async fn ask_about_transcript(
+/// Transcrição com hora e falante, uma linha por fala ("[mm:ss] Nome: texto"), juntando
+/// trechos seguidos do mesmo falante.
+pub fn render_timed(segments: &[TranscriptSegment]) -> String {
+    let mut out = String::new();
+    let mut last_label = String::new();
+    for s in segments {
+        let text = s.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let label = speaker_label(s);
+        if label == last_label {
+            out.push(' ');
+            out.push_str(text);
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let secs = s.timestamp_ms / 1000;
+            out.push_str(&format!("[{:02}:{:02}] {}: {}", secs / 60, secs % 60, label.trim_matches(['[', ']']), text));
+            last_label = label;
+        }
+    }
+    out
+}
+
+/// Pergunta sobre uma reunião (salva ou ao vivo), com falantes, horários e memória.
+pub async fn ask_meeting(
     question: &str,
     transcript: &str,
+    memory: &str,
+    live: bool,
     api_key: &str,
     model: &str,
     endpoint: &str,
 ) -> Result<String> {
-    if transcript.trim().is_empty() {
-        return Err(anyhow::anyhow!("Transcrição vazia — não é possível responder perguntas"));
-    }
-
-    let system = "Você é um assistente que responde perguntas sobre transcrições de reuniões.\
-\nSeja objetivo e baseie-se apenas no conteúdo fornecido.\
-\nSe a informação não estiver na transcrição, diga isso claramente.\
-\nResponda sempre em português do Brasil.";
-
-    let user = format!(
-        "Transcrição da reunião:\n---\n{transcript}\n---\n\nPergunta: {question}"
+    let when = if live {
+        "A reunião ESTÁ ACONTECENDO agora; a transcrição vai até este momento. Respostas curtas (o usuário \
+        está em call): 1 a 4 linhas, direto ao ponto."
+    } else {
+        "A reunião já terminou."
+    };
+    let system = format!(
+        "Você responde perguntas sobre a transcrição de uma reunião de uma gestora de fundos (JGP).\n\
+        {when}\n\
+        Cada linha da transcrição começa com [mm:ss] e o falante ('Eu' = o usuário do app).\n\
+        Baseie-se só na transcrição. Cite o horário entre colchetes, como [12:34], quando apontar o que \
+        alguém disse. Se não estiver na transcrição, diga claramente. Responda em português do Brasil.{memory}"
     );
+    let user = format!("Transcrição:\n---\n{transcript}\n---\n\nPergunta: {question}");
+    call_gpt_text(&system, &user, api_key, model, if live { 400 } else { 1200 }, endpoint).await
+}
 
-    call_gpt_text(system, &user, api_key, model, 800, endpoint).await
+/// Termos de busca (com sinônimos e variações) para achar reuniões sobre a pergunta.
+pub async fn search_terms(question: &str, api_key: &str, model: &str, endpoint: &str) -> Result<Vec<String>> {
+    let system = "Extraia termos de busca para localizar, em transcrições de reuniões em português, os trechos \
+        que respondem à pergunta. Inclua nomes próprios (clientes, pessoas, fundos, gestoras), variações e \
+        sinônimos prováveis (ex.: 'resgate' → 'resgatar', 'sair do fundo'). Palavras ou expressões curtas, \
+        sem palavras genéricas como 'reunião' ou 'cliente'. Responda em JSON: {\"terms\": [\"...\"]} (até 12).";
+    let content = call_gpt(system, question, api_key, model, 200, endpoint).await?;
+    #[derive(Deserialize)]
+    struct Terms {
+        #[serde(default)]
+        terms: Vec<String>,
+    }
+    let parsed: Terms = serde_json::from_str(&content).unwrap_or(Terms { terms: Vec::new() });
+    Ok(parsed.terms.into_iter().map(|t| t.trim().to_string()).filter(|t| t.chars().count() >= 2).collect())
+}
+
+/// Responde com base em trechos de várias reuniões, citando as fontes como [n].
+pub async fn answer_across_meetings(
+    question: &str,
+    sources_block: &str,
+    memory: &str,
+    api_key: &str,
+    model: &str,
+    endpoint: &str,
+) -> Result<String> {
+    let system = format!(
+        "Você responde perguntas sobre o histórico de reuniões de um profissional de Relações com \
+        Investidores de uma gestora de fundos (JGP). Abaixo vêm trechos numerados [1], [2]... de várias \
+        reuniões, com título, data e o que foi dito ('Eu' = o usuário).\n\
+        Regras:\n\
+        - Use só os trechos. Se não bastarem, diga o que falta.\n\
+        - Cite a fonte de cada afirmação com o número entre colchetes, ex.: [3] ou [1][4].\n\
+        - Seja objetivo; use lista quando houver vários itens. Datas no formato dd/mm/aaaa.\n\
+        - Responda em português do Brasil.{memory}"
+    );
+    let user = format!("Trechos:\n{sources_block}\n\nPergunta: {question}");
+    call_gpt_text(&system, &user, api_key, model, 1500, endpoint).await
+}
+
+/// Fatos duradouros sugeridos a partir do resumo de uma reunião: (assunto, fato).
+pub async fn extract_memory_facts(
+    title: &str,
+    client: &str,
+    summary: &str,
+    known: &[String],
+    api_key: &str,
+    model: &str,
+    endpoint: &str,
+) -> Result<Vec<(String, String)>> {
+    let system = "Você mantém a memória de longo prazo de um profissional de Relações com Investidores de uma \
+        gestora (JGP). Do resumo da reunião, extraia só FATOS DURADOUROS que continuarão úteis em reuniões \
+        futuras: quem decide e como é o processo de decisão do cliente, restrições e preferências de \
+        investimento, mandato, perfil de risco, preferências de comunicação, relações entre pessoas, \
+        fundos que o cliente tem ou recusou e por quê. NÃO inclua eventos pontuais, próximos passos, \
+        datas de reunião ou o que já está na lista de fatos conhecidos. Cada fato: uma frase curta e \
+        autossuficiente. 'subject' = cliente/pessoa/fundo a que se refere (vazio se for geral). \
+        Responda em JSON: {\"facts\": [{\"subject\": \"...\", \"text\": \"...\"}]} — no máximo 5; lista vazia \
+        se não houver nada duradouro.";
+    let user = format!(
+        "Reunião: {title}\nCliente: {client}\n\nFatos já conhecidos:\n{}\n\nResumo:\n{summary}",
+        if known.is_empty() { "(nenhum)".to_string() } else { known.join("\n") }
+    );
+    let content = call_gpt(system, &user, api_key, model, 600, endpoint).await?;
+    #[derive(Deserialize)]
+    struct Fact {
+        #[serde(default)]
+        subject: String,
+        #[serde(default)]
+        text: String,
+    }
+    #[derive(Deserialize)]
+    struct Facts {
+        #[serde(default)]
+        facts: Vec<Fact>,
+    }
+    let parsed: Facts = serde_json::from_str(&content).context(format!("Memória: JSON inválido: {content}"))?;
+    Ok(parsed.facts.into_iter().map(|f| (f.subject, f.text)).collect())
+}
+
+/// One-pager visual da reunião (mapa): JSON livre, renderizado pelo front.
+pub async fn generate_visual(
+    title: &str,
+    transcript: &str,
+    summary: &str,
+    memory: &str,
+    api_key: &str,
+    model: &str,
+    endpoint: &str,
+) -> Result<serde_json::Value> {
+    let system = format!(
+        "Monte um one-pager visual de uma reunião de uma gestora de fundos (JGP), para o gestor bater o olho. \
+        Responda em JSON exatamente neste formato:\n\
+        {{\"headline\": \"uma frase com o essencial\",\n\
+          \"client\": \"cliente/empresa (ou vazio)\",\n\
+          \"interest\": 1-5 (interesse do cliente em investir/avançar; 0 se não se aplica),\n\
+          \"interest_label\": \"por que essa nota, em poucas palavras\",\n\
+          \"topics\": [{{\"title\": \"tema\", \"points\": [\"ponto curto\", ...]}}],  (3 a 6 temas, até 4 pontos cada)\n\
+          \"numbers\": [{{\"label\": \"o quê\", \"value\": \"valor citado\"}}],  (valores, prazos, % citados; pode ser vazio)\n\
+          \"objections\": [\"objeção curta\"],\n\
+          \"next_steps\": [{{\"who\": \"quem\", \"what\": \"o quê\", \"when\": \"prazo ou vazio\"}}]}}\n\
+        Frases curtas, sem enrolação, em português do Brasil.{memory}"
+    );
+    let user = format!("Reunião: {title}\n\nResumo:\n{summary}\n\nTranscrição:\n---\n{transcript}\n---");
+    let content = call_gpt(&system, &user, api_key, model, 1500, endpoint).await?;
+    serde_json::from_str(&content).context(format!("Mapa: JSON inválido: {content}"))
 }
 
 // ─── Utilitários ──────────────────────────────────────────────────────────────

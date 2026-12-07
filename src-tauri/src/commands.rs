@@ -175,7 +175,7 @@ impl CaptureSession {
     }
 
     /// Cópia dos segmentos ordenada por timestamp.
-    fn sorted_segments(&self) -> Vec<storage::TranscriptSegment> {
+    pub fn sorted_segments(&self) -> Vec<storage::TranscriptSegment> {
         let mut segs = self.segments.lock().clone();
         segs.sort_by_key(|s| s.timestamp_ms);
         segs
@@ -184,6 +184,10 @@ impl CaptureSession {
 
 fn join_segments(segs: &[storage::TranscriptSegment]) -> String {
     segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+pub fn join_segments_pub(segs: &[storage::TranscriptSegment]) -> String {
+    join_segments(segs)
 }
 
 pub struct AppState {
@@ -235,7 +239,7 @@ impl AppState {
         }
     }
 
-    fn current_session(&self) -> Arc<CaptureSession> {
+    pub fn current_session(&self) -> Arc<CaptureSession> {
         Arc::clone(&self.session.lock())
     }
 
@@ -533,9 +537,9 @@ fn insert_segment(
 
 /// Gera o resumo automático (Feature 15) da reunião já salva, com a transcrição
 /// completa. Chamado pelo worker DEPOIS do draining e do re-save.
-async fn run_auto_summary(app: &AppHandle, meeting_id: &str) {
+async fn run_auto_summary(app: &AppHandle, meeting_id: &str, force: bool) {
     let settings = storage::load_settings().unwrap_or_default();
-    if !settings.auto_summary {
+    if !settings.auto_summary && !force {
         return;
     }
     let (api_key, endpoint) = summary_credentials(&settings);
@@ -581,6 +585,14 @@ async fn run_auto_summary(app: &AppHandle, meeting_id: &str) {
                 if let Err(e) = chapters_for(meeting_id).await {
                     log::warn!("Temas de {meeting_id} não gerados: {e}");
                 }
+            }
+            // Sugestões de memória (ficam aguardando aprovação)
+            match crate::memory::suggest_from_meeting(meeting_id).await {
+                Ok(n) if n > 0 => {
+                    let _ = app.emit("memory-suggested", n);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("Sugestões de memória de {meeting_id}: {e}"),
             }
         }
         Err(e) => {
@@ -628,7 +640,13 @@ fn summary_extras(meeting: &Meeting, settings: &storage::AppSettings) -> ai::Sum
         })
         .collect();
 
-    ai::SummaryExtras { template, highlights, images, vocabulary: meeting.vocabulary.clone() }
+    ai::SummaryExtras {
+        template,
+        highlights,
+        images,
+        vocabulary: meeting.vocabulary.clone(),
+        memory: crate::memory::prompt_block_for(meeting),
+    }
 }
 
 /// Gera e salva os temas da reunião (linha do tempo). Devolve a lista.
@@ -1019,7 +1037,7 @@ pub async fn start_capture(
         if !final_done {
             run_identify_speakers(&app_clone, &meeting_id).await;
         }
-        run_auto_summary(&app_clone, &meeting_id).await;
+        run_auto_summary(&app_clone, &meeting_id, false).await;
         // Gravação vinculada à agenda: resumo + ações viram rascunho no JGRC
         run_calendar_draft(&app_clone, &meeting_id).await;
         log::info!("Worker de transcrição encerrado ({meeting_id})");
@@ -1976,7 +1994,8 @@ pub async fn generate_followup_email(
     let model = model.unwrap_or_else(|| ai::default_model().to_string());
     let endpoint = base_url.as_deref().unwrap_or(ai::OPENAI_ENDPOINT);
 
-    let email = ai::generate_followup_email(&meeting.transcript, &summary, &api_key, &model, endpoint)
+    let memory = crate::memory::prompt_block_for(&meeting);
+    let email = ai::generate_followup_email(&meeting.transcript, &summary, &api_key, &model, endpoint, &memory)
         .await
         .map_err(|e| format!("Erro ao gerar e-mail: {e}"))?;
 
@@ -3314,19 +3333,94 @@ pub async fn ask_about_transcript(
     model: Option<String>,
     base_url: Option<String>,
 ) -> Result<String, String> {
-    let meeting =
-        storage::load_meeting(&meeting_id).map_err(|e| format!("Reunião não encontrada: {e}"))?;
+    // Chave/endpoint vêm das Configurações (provider de resumos); mantidos na assinatura por compatibilidade
+    let _ = (api_key, base_url);
+    crate::knowledge::ask_saved_meeting(&meeting_id, &question, model).await
+}
 
-    if meeting.transcript.trim().is_empty() {
-        return Err("Transcrição vazia — não é possível responder perguntas".to_string());
+/// Escolhe um arquivo de áudio (diálogo nativo). None = cancelou.
+#[tauri::command]
+pub async fn pick_audio_file(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Importar áudio de reunião")
+        .add_filter("Áudio", final_pass::IMPORT_EXTENSIONS)
+        .blocking_pick_file();
+    Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string()))
+}
+
+/// Importa um áudio gravado fora do app (celular, gravador, WhatsApp): cria a reunião e, em
+/// segundo plano, transcreve com o ElevenLabs (separando quem falou), nomeia e resume.
+/// Devolve o id da reunião; o progresso vem pelo evento "import-progress".
+#[tauri::command]
+pub async fn import_audio_file(app: AppHandle, path: String, title: Option<String>) -> Result<String, String> {
+    let settings = storage::load_settings().unwrap_or_default();
+    if settings.elevenlabs_api_key.trim().is_empty() {
+        return Err("Configure a chave do ElevenLabs (Configurações → Transcrição final) para importar áudio.".into());
     }
+    let src = std::path::PathBuf::from(&path);
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !final_pass::IMPORT_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!("Formato não suportado (.{ext}). Use mp3, m4a, wav, ogg, opus, webm, aac ou flac."));
+    }
+    let meta = std::fs::metadata(&src).map_err(|e| format!("Arquivo não encontrado: {e}"))?;
 
-    let model = model.unwrap_or_else(|| ai::default_model().to_string());
-    let endpoint = base_url.as_deref().unwrap_or(ai::OPENAI_ENDPOINT);
+    let mut meeting = Meeting::new();
+    meeting.title = title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| src.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .unwrap_or(meeting.title);
+    // Data da gravação ≈ última modificação do arquivo
+    if let Ok(modified) = meta.modified() {
+        meeting.started_at = chrono::DateTime::<chrono::Utc>::from(modified);
+    }
+    meeting.ended_at = Some(meeting.started_at);
+    meeting.meeting_type = Some(settings.default_meeting_type.clone());
+    meeting.segments = Some(Vec::new());
+    let id = meeting.id.clone();
 
-    ai::ask_about_transcript(&question, &meeting.transcript, &api_key, &model, endpoint)
-        .await
-        .map_err(|e| format!("Erro ao responder pergunta: {e}"))
+    let dest = final_pass::import_path(&id, &ext).map_err(|e| e.to_string())?;
+    std::fs::copy(&src, &dest).map_err(|e| format!("Erro ao copiar o áudio: {e}"))?;
+    storage::save_meeting(&meeting).map_err(|e| format!("Erro ao salvar: {e}"))?;
+
+    let app2 = app.clone();
+    let id2 = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = WorkerGuard::new(&app2);
+        let emit = |stage: &str, error: Option<String>| {
+            let _ = app2.emit("import-progress", serde_json::json!({ "meeting_id": id2, "stage": stage, "error": error }));
+        };
+        emit("transcribing", None);
+        match final_pass::run(&id2).await {
+            Ok(0) => emit("error", Some("Nenhuma fala encontrada no áudio.".into())),
+            Ok(_) => {
+                emit("summarizing", None);
+                run_auto_summary(&app2, &id2, true).await;
+                emit("done", None);
+            }
+            Err(e) => emit("error", Some(e)),
+        }
+    });
+    Ok(id)
+}
+
+/// Apaga trechos da transcrição ("fora do registro" depois da reunião).
+/// `keys`: (source, timestamp_ms) de cada trecho.
+#[tauri::command]
+pub async fn delete_meeting_segments(meeting_id: String, keys: Vec<(String, u64)>) -> Result<usize, String> {
+    let mut removed = 0;
+    storage::update_meeting(&meeting_id, |m| {
+        if let Some(segs) = m.segments.as_mut() {
+            let before = segs.len();
+            segs.retain(|s| !keys.iter().any(|(src, ts)| &s.source == src && s.timestamp_ms == *ts));
+            removed = before - segs.len();
+            m.transcript = join_segments(segs);
+        }
+    })
+    .map_err(|e| format!("Erro ao salvar: {e}"))?;
+    Ok(removed)
 }
 
 /// Retorna a lista de dispositivos de captura de áudio (microfones) disponíveis no sistema.

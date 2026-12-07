@@ -33,6 +33,33 @@ pub fn audio_path(meeting_id: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{meeting_id}.pcm")))
 }
 
+/// Extensões aceitas no "Importar áudio" (o Scribe aceita todas).
+pub const IMPORT_EXTENSIONS: &[&str] = &["mp3", "m4a", "wav", "ogg", "opus", "webm", "aac", "flac", "mp4", "mpeg", "wma"];
+
+/// Áudio importado de fora (celular, gravador): meetings/audio/{id}.import.{ext}
+pub fn import_path(meeting_id: &str, ext: &str) -> Result<PathBuf> {
+    let pcm = audio_path(meeting_id)?;
+    Ok(pcm.with_file_name(format!("{meeting_id}.import.{ext}")))
+}
+
+/// Arquivo importado já guardado para esta reunião, se houver.
+fn find_import(meeting_id: &str) -> Option<PathBuf> {
+    IMPORT_EXTENSIONS.iter().filter_map(|ext| import_path(meeting_id, ext).ok()).find(|p| p.exists())
+}
+
+fn mime_for(ext: &str) -> &'static str {
+    match ext {
+        "mp3" | "mpeg" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "webm" => "audio/webm",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    }
+}
+
 /// Liga a transcrição final? (provider escolhido + chave preenchida)
 pub fn enabled(settings: &storage::AppSettings) -> bool {
     settings.final_pass_provider == "elevenlabs" && !settings.elevenlabs_api_key.trim().is_empty()
@@ -120,18 +147,28 @@ async fn transcribe(
     keyterms: &[String],
     zero_retention: bool,
 ) -> Result<Vec<TranscriptSegment>> {
-    let pcm = fs::read(audio_path(meeting_id)?).context("Áudio da gravação não encontrado")?;
-    if pcm.len() < SAMPLE_RATE as usize * 2 {
-        return Ok(Vec::new());
-    }
-    let wav = pcm_to_wav(&pcm)?;
+    // Áudio importado (arquivo original) ou o da chamada gravado pelo app (PCM → WAV)
+    let (bytes, file_name, mime) = match find_import(meeting_id) {
+        Some(path) => {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            let bytes = fs::read(&path).context("Áudio importado não encontrado")?;
+            (bytes, format!("audio.{ext}"), mime_for(&ext))
+        }
+        None => {
+            let pcm = fs::read(audio_path(meeting_id)?).context("Áudio da gravação não encontrado")?;
+            if pcm.len() < SAMPLE_RATE as usize * 2 {
+                return Ok(Vec::new());
+            }
+            (pcm_to_wav(&pcm)?, "chamada.wav".to_string(), "audio/wav")
+        }
+    };
 
     let mut form = reqwest::multipart::Form::new()
         .text("model_id", MODEL)
         .text("diarize", "true")
         .text("tag_audio_events", "false")
         .text("timestamps_granularity", "word")
-        .part("file", reqwest::multipart::Part::bytes(wav).file_name("chamada.wav").mime_str("audio/wav")?);
+        .part("file", reqwest::multipart::Part::bytes(bytes).file_name(file_name).mime_str(mime)?);
     if !language.is_empty() {
         form = form.text("language_code", language.to_string());
     }
@@ -274,12 +311,19 @@ pub async fn run(meeting_id: &str) -> Result<usize, String> {
         segs.extend(turns);
         segs.sort_by_key(|s| s.timestamp_ms);
         m.transcript = segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+        // Áudio importado: a duração vem da última fala
+        if m.duration_secs == 0 {
+            m.duration_secs = segs.last().map(|s| s.timestamp_ms / 1000 + 5).unwrap_or(0);
+        }
         m.segments = Some(segs);
         m.final_pass = Some(format!("elevenlabs:{MODEL}"));
     })
     .map_err(|e| format!("Erro ao salvar: {e}"))?;
 
     if let Ok(path) = audio_path(meeting_id) {
+        let _ = fs::remove_file(path);
+    }
+    if let Some(path) = find_import(meeting_id) {
         let _ = fs::remove_file(path);
     }
     Ok(count)
@@ -311,7 +355,7 @@ async fn name_speakers(
 
 /// Ainda há áudio guardado (o envio falhou) — dá para tentar de novo.
 pub fn has_pending_audio(meeting_id: &str) -> bool {
-    audio_path(meeting_id).map(|p| p.exists()).unwrap_or(false)
+    audio_path(meeting_id).map(|p| p.exists()).unwrap_or(false) || find_import(meeting_id).is_some()
 }
 
 #[cfg(test)]

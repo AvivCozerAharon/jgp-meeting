@@ -1,7 +1,8 @@
 // components/TranscriptionPanel.tsx
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import clsx from "clsx";
-import { FileText, Copy, Check, Mic, Volume2, Search, ChevronUp, ChevronDown, X, Replace, Pencil } from "lucide-react";
+import { FileText, Copy, Check, Mic, Volume2, Search, ChevronUp, ChevronDown, X, Replace, Pencil, Trash2 } from "lucide-react";
+import { deleteMeetingSegments } from "@/services/knowledgeService";
 import { invoke } from "@tauri-apps/api/core";
 import { ProcessingBadge } from "./LoadingSpinner";
 import { RecordingDot } from "./AudioIndicator";
@@ -257,21 +258,43 @@ const SegmentSpanInner: React.FC<SegmentSpanProps> = ({
     }
   }, [displayText]);
 
+  // Apagar o trecho (fora do registro). onMouseDown para não disparar o blur/salvar antes.
+  const handleDelete = useCallback(async (e: React.MouseEvent) => {
+    e.preventDefault();
+    if (!meetingId) return;
+    setEditing(false);
+    try {
+      await deleteMeetingSegments(meetingId, [[segment.source, segment.timestamp_ms]]);
+      onEdited?.();
+    } catch (err) {
+      console.error("Erro ao apagar trecho:", err);
+    }
+  }, [meetingId, segment.source, segment.timestamp_ms, onEdited]);
+
   if (editing) {
     return (
-      <textarea
-        ref={textareaRef}
-        value={editText}
-        onChange={e => setEditText(e.target.value)}
-        onBlur={handleSave}
-        onKeyDown={handleKeyDown}
-        className={clsx(
-          "block w-full my-1 text-sm leading-relaxed resize-none bg-transparent outline-none",
-          "text-surface-700 dark:text-surface-300",
-          "border-b border-primary-400 dark:border-primary-500"
-        )}
-        rows={Math.max(2, Math.ceil(editText.length / 90), editText.split("\n").length)}
-      />
+      <span className="block">
+        <textarea
+          ref={textareaRef}
+          value={editText}
+          onChange={e => setEditText(e.target.value)}
+          onBlur={handleSave}
+          onKeyDown={handleKeyDown}
+          className={clsx(
+            "block w-full my-1 text-sm leading-relaxed resize-none bg-transparent outline-none",
+            "text-surface-700 dark:text-surface-300",
+            "border-b border-primary-400 dark:border-primary-500"
+          )}
+          rows={Math.max(2, Math.ceil(editText.length / 90), editText.split("\n").length)}
+        />
+        <span className="flex items-center gap-3 text-[11px] text-surface-400">
+          Enter salva · Esc cancela
+          <button onMouseDown={handleDelete} className="flex items-center gap-1 text-red-500 hover:underline"
+                  title="Remove este trecho da transcrição (fora do registro). Gere o resumo de novo depois.">
+            <Trash2 className="w-3 h-3" />Apagar trecho
+          </button>
+        </span>
+      </span>
     );
   }
 
@@ -399,6 +422,20 @@ const SegmentBlock: React.FC<SegmentBlockProps> = ({
 }) => {
   const isMic = group.source === "mic";
   const isProcessing = isLastGroup && processingSource === group.source;
+  const canDelete = !!meetingId && !isCapturing;
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const deleteBlock = async () => {
+    if (!meetingId) return;
+    try {
+      await deleteMeetingSegments(meetingId, group.segments.map(s => [s.source, s.timestamp_ms] as [string, number]));
+      onEdited?.();
+    } catch (err) {
+      console.error("Erro ao apagar bloco:", err);
+    } finally {
+      setConfirmDelete(false);
+    }
+  };
 
   return (
     <>
@@ -409,7 +446,7 @@ const SegmentBlock: React.FC<SegmentBlockProps> = ({
           <div className="flex-1 border-t border-dashed border-surface-200 dark:border-surface-700" />
         </div>
       )}
-      <div>
+      <div className="group/block">
         <div className="flex items-center gap-2 mb-1">
           <span className="text-[11px] font-mono tabular-nums text-surface-400 dark:text-surface-500">
             {formatOffset(group.startMs)}
@@ -431,6 +468,21 @@ const SegmentBlock: React.FC<SegmentBlockProps> = ({
               "w-1.5 h-1.5 rounded-full animate-pulse",
               isMic ? "bg-emerald-400" : "bg-blue-400",
             )} />
+          )}
+          {canDelete && (
+            confirmDelete ? (
+              <span className="ml-auto flex items-center gap-2 text-[11px]">
+                <span className="text-surface-500">Apagar este bloco (fora do registro)?</span>
+                <button onClick={deleteBlock} className="font-semibold text-red-500 hover:underline">Apagar</button>
+                <button onClick={() => setConfirmDelete(false)} className="text-surface-400 hover:underline">Cancelar</button>
+              </span>
+            ) : (
+              <button onClick={() => setConfirmDelete(true)}
+                      title="Apagar este bloco da transcrição (fora do registro)"
+                      className="ml-auto p-0.5 rounded text-surface-300 hover:text-red-500 opacity-0 group-hover/block:opacity-100 transition-opacity">
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )
           )}
         </div>
         <p className="text-sm leading-relaxed text-surface-700 dark:text-surface-300 whitespace-pre-wrap selection:bg-primary-100 dark:selection:bg-primary-500/30">

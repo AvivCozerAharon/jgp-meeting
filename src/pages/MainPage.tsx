@@ -7,10 +7,11 @@
 import React, { useState, useCallback, useEffect } from "react";
 import clsx from "clsx";
 import {
-  Mic, MicOff, AlertCircle, X, Volume2, Pause, Play, Square, CalendarDays, History, Link2, Sparkles, Check,
-  Bookmark, Image as ImageIcon,
+  Mic, MicOff, AlertCircle, X, Volume2, Play, Square, CalendarDays, History, Link2, Sparkles, Check,
+  Bookmark, Image as ImageIcon, EyeOff,
 } from "lucide-react";
 import { PhotoStrip } from "@/components/PhotoStrip";
+import { LiveAskCard } from "@/components/LiveAskCard";
 import { fmtOffset, markHighlight } from "@/services/meetingExtrasService";
 import { getSettings } from "@/services/storageService";
 import { listen } from "@tauri-apps/api/event";
@@ -316,8 +317,17 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
                 </span>
                 <LiveWaveform event="audio-level" isActive={!isPaused} color="bg-primary-500" barCount={40}
                               className="flex-1 h-8" aria-label="Nível do áudio" />
-                <span className="tag"><Sparkles className="w-3 h-3" />{isPaused ? "Pausado" : processingSource ? "Transcrevendo…" : "Ouvindo"}</span>
+                <span className={clsx("tag", isPaused && "!text-amber-600 dark:!text-amber-400")}>
+                  {isPaused ? <EyeOff className="w-3 h-3" /> : <Sparkles className="w-3 h-3" />}
+                  {isPaused ? "Fora do registro" : processingSource ? "Transcrevendo…" : "Ouvindo"}
+                </span>
               </div>
+              {isPaused && (
+                <div className="flex items-center gap-2 px-5 py-2 text-[12.5px] bg-amber-500/10 text-amber-700 dark:text-amber-400 border-b border-amber-500/20">
+                  <EyeOff className="w-3.5 h-3.5" />
+                  Fora do registro: nada está sendo gravado nem transcrito (nem para a transcrição final). Clique em Retomar para voltar.
+                </div>
+              )}
               <div className="flex-1 min-h-0">
                 <TranscriptionPanel
                   segments={transcriptionState.segments}
@@ -332,8 +342,9 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
                 <button className={clsx("btn", micMuted && "!text-red-500")} onClick={captureActions.toggleMicMute}>
                   {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}{micMuted ? "Mic mutado" : "Mutar mic"}
                 </button>
-                <button className={clsx("btn", isPaused && "!text-amber-500")} onClick={captureActions.togglePause}>
-                  {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}{isPaused ? "Retomar" : "Pausar"}
+                <button className={clsx("btn", isPaused && "!text-amber-500")} onClick={captureActions.togglePause}
+                        title="Fora do registro: para de gravar e transcrever até retomar — o trecho não fica guardado em lugar nenhum">
+                  {isPaused ? <Play className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}{isPaused ? "Retomar" : "Fora do registro"}
                 </button>
                 <button className="btn" onClick={() => markHighlight().catch(console.error)}
                         title={`Marca este momento como importante — o resumo dá destaque (${highlightHotkey.replace(/\+/g, " ")})`}>
@@ -347,7 +358,8 @@ export const MainPage: React.FC<MainPageProps> = ({ onMeetingSaved, onRecordingC
               </div>
             </div>
 
-            <div className="flex flex-col gap-4 min-h-0">
+            <div className="flex flex-col gap-4 min-h-0 overflow-y-auto">
+              <LiveAskCard />
               <div className="card p-4 flex flex-col gap-3">
                 <div className="flex items-center gap-2 font-semibold text-sm text-surface-900 dark:text-surface-100">
                   <Link2 className="w-4 h-4" /> {activeLink ? "Reunião vinculada" : "Sem reunião vinculada"}

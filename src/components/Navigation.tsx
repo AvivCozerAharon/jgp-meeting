@@ -4,7 +4,7 @@
 
 import React, { useEffect, useState } from "react";
 import clsx from "clsx";
-import { Mic, History, Settings, Loader2, Check, AlertCircle, CalendarDays } from "lucide-react";
+import { Mic, History, Settings, Loader2, Check, AlertCircle, CalendarDays, Sparkles, Brain } from "lucide-react";
 import type { AppPage } from "@/types";
 import { getSettings } from "@/services/storageService";
 import jgpLogo from "../assets/marca-jgp-white.png";
@@ -19,6 +19,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: "main", label: "Gravar", icon: Mic },
   { id: "calendar", label: "Agenda", icon: CalendarDays },
   { id: "history", label: "Histórico", icon: History },
+  { id: "ask", label: "Perguntar", icon: Sparkles },
+  { id: "memory", label: "Memória", icon: Brain },
   { id: "settings", label: "Configurações", icon: Settings },
 ];
 
@@ -34,6 +36,8 @@ interface NavigationProps {
   drainingPending?: number;
   /** Total de chunks */
   drainingTotal?: number;
+  /** Sugestões novas de memória aguardando aprovação */
+  memoryBadge?: number;
 }
 
 export const Navigation: React.FC<NavigationProps> = ({
@@ -44,6 +48,7 @@ export const Navigation: React.FC<NavigationProps> = ({
   drainingProgress = 0,
   drainingPending = 0,
   drainingTotal = 0,
+  memoryBadge = 0,
 }) => {
   const [jgrcConnected, setJgrcConnected] = useState<boolean | null>(null);
 
@@ -83,6 +88,11 @@ export const Navigation: React.FC<NavigationProps> = ({
             <Icon className="w-4 h-4" />
             {label}
             {id === "main" && isRecording && <span className="ml-auto w-2 h-2 rounded-full bg-red-500 animate-pulse" />}
+            {id === "memory" && memoryBadge > 0 && (
+              <span className="ml-auto text-[10px] font-semibold px-1.5 rounded-full bg-amber-500 text-white" title="Sugestões de memória para aprovar">
+                {memoryBadge}
+              </span>
+            )}
           </button>
         );
       })}

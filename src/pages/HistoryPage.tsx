@@ -8,9 +8,12 @@ import clsx from "clsx";
 import {
   Clock, RefreshCw, Calendar, AlertCircle, X, Mail, LayoutList, Search, MessageCircle,
   Pencil, Check, Upload, ExternalLink, ListChecks, FileText, Trash2, Building2, CalendarDays, Link2, Send,
-  Sparkles, Bookmark, Users,
+  Sparkles, Bookmark, Users, FileAudio, Map as MapIcon,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { pickAudioFile, importAudioFile } from "@/services/knowledgeService";
+import { MeetingVisualView } from "@/components/MeetingVisualView";
 import { LinkMeetingModal } from "@/components/LinkMeetingModal";
 import { PhotoStrip } from "@/components/PhotoStrip";
 import { MeetingTimeline } from "@/components/MeetingTimeline";
@@ -32,8 +35,12 @@ import type { Meeting, AppSettings, Tag } from "@/types";
 import { MEETING_TYPE_LABELS } from "@/types";
 
 interface HistoryPageProps {
-  /** Reunião a abrir ao entrar (vinda da tela Gravar) */
+  /** Reunião a abrir ao entrar (vinda da tela Gravar / Perguntar) */
   focusMeetingId?: string | null;
+  /** Instante a mostrar na transcrição (fonte citada no Perguntar) */
+  focusTimestamp?: number | null;
+  /** Muda a cada pedido de foco (abrir a mesma reunião de novo) */
+  focusNonce?: number;
 }
 
 /** "Hoje", "Ontem" ou a data por extenso — agrupa a lista */
@@ -51,7 +58,7 @@ function hhmm(iso: string): string {
   return new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
-export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
+export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId, focusTimestamp, focusNonce }) => {
   const [state, actions] = useMeetingHistory();
   const { meetings, allMeetings, isLoading, selectedMeeting, isGeneratingSummary, error, searchQuery } = state;
   const draining = useDraining();
@@ -72,13 +79,47 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
 
   // Abre a reunião pedida pela tela Gravar; senão, a mais recente
   const autoSelected = useRef(false);
+  const [seekRequest, setSeekRequest] = useState<{ id: string; ts: number; nonce: number } | null>(null);
   useEffect(() => {
     if (focusMeetingId) {
       autoSelected.current = true;
       actions.selectMeeting(focusMeetingId);
+      setSeekRequest(focusTimestamp != null ? { id: focusMeetingId, ts: focusTimestamp, nonce: focusNonce ?? Date.now() } : null);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusMeetingId]);
+  }, [focusMeetingId, focusNonce]);
+
+  // ── Importar áudio (gravado fora do app) ──
+  const [importing, setImporting] = useState<{ id: string; stage: string } | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  useEffect(() => {
+    const p = listen<{ meeting_id: string; stage: string; error?: string | null }>("import-progress", (e) => {
+      const { meeting_id, stage, error } = e.payload;
+      if (stage === "done" || stage === "error") {
+        setImporting(null);
+        if (error) setImportError(`Importação: ${error}`);
+        actions.refresh();
+        actions.selectMeeting(meeting_id);
+      } else {
+        setImporting({ id: meeting_id, stage });
+      }
+    });
+    return () => { p.then((fn) => fn()).catch(() => {}); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const handleImport = async () => {
+    setImportError(null);
+    try {
+      const path = await pickAudioFile();
+      if (!path) return;
+      const id = await importAudioFile(path);
+      setImporting({ id, stage: "transcribing" });
+      actions.refresh();
+      actions.selectMeeting(id);
+    } catch (e) {
+      setImportError(String(e));
+    }
+  };
   useEffect(() => {
     if (autoSelected.current || isLoading || selectedMeeting || allMeetings.length === 0) return;
     autoSelected.current = true;
@@ -122,10 +163,28 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
           </div>
         </div>
         <div className="flex-1" />
+        {importing && (
+          <span className="flex items-center gap-1.5 text-xs text-surface-500">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            {importing.stage === "summarizing" ? "Resumindo o áudio importado…" : "Transcrevendo o áudio importado (alguns minutos)…"}
+          </span>
+        )}
+        <button className="btn btn-sm" onClick={handleImport} disabled={!!importing}
+                title="Áudio gravado no celular, gravador ou WhatsApp (mp3, m4a, wav, ogg, opus…): transcreve separando quem falou e resume">
+          <FileAudio className="w-3.5 h-3.5" /> Importar áudio
+        </button>
         <button className="btn btn-sm btn-ghost" onClick={actions.refresh} disabled={isLoading}>
           <RefreshCw className={clsx("w-3.5 h-3.5", isLoading && "animate-spin")} /> Atualizar
         </button>
       </div>
+
+      {importError && (
+        <div className="mx-6 mt-4 flex items-start gap-2 p-3 rounded-xl text-sm bg-red-500/10 text-red-700 dark:text-red-400 flex-shrink-0">
+          <AlertCircle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+          <span className="flex-1">{importError}</span>
+          <button onClick={() => setImportError(null)} className="opacity-60 hover:opacity-100"><X className="w-4 h-4" /></button>
+        </div>
+      )}
 
       {error && !selectedMeeting && (
         <div className="mx-6 mt-4 flex items-start gap-2 p-3 rounded-xl text-sm bg-red-500/10 text-red-700 dark:text-red-400 flex-shrink-0">
@@ -236,6 +295,8 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
               onReload={() => { actions.selectMeeting(selectedMeeting.id); actions.refresh(); }}
               onTagsChange={() => actions.refresh()}
               onTagsUpdated={(updated) => setAllTags(updated)}
+              seekRequest={seekRequest?.id === selectedMeeting.id ? seekRequest : null}
+              isImporting={importing?.id === selectedMeeting.id}
             />
           ) : !isLoading && (
             <div className="h-full flex flex-col items-center justify-center gap-3 text-center">
@@ -255,7 +316,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({ focusMeetingId }) => {
 
 // ─── Vista de Detalhe ──────────────────────────────────────────────────────────
 
-type DetailTab = "summary" | "actions" | "transcript" | "qa" | "email";
+type DetailTab = "summary" | "map" | "actions" | "transcript" | "qa" | "email";
 
 interface MeetingDetailViewProps {
   meeting: Meeting;
@@ -270,12 +331,26 @@ interface MeetingDetailViewProps {
   onReload: () => void;
   onTagsChange: (meetingId: string, newTagIds: string[]) => void;
   onTagsUpdated: (tags: Tag[]) => void;
+  /** Ir até um instante da transcrição ao abrir (fonte do Perguntar) */
+  seekRequest?: { ts: number; nonce: number } | null;
+  /** Áudio importado ainda transcrevendo */
+  isImporting?: boolean;
 }
 
 const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
   meeting, allTags, onGenerateSummary, isGeneratingSummary, error, onClearError,
-  onUpdateMeta, onDelete, onReload, onTagsChange, onTagsUpdated,
+  onUpdateMeta, onDelete, onReload, onTagsChange, onTagsUpdated, seekRequest, isImporting,
 }) => {
+  // Fonte citada no Perguntar: abre na Transcrição já no trecho (espera os segmentos chegarem)
+  const segCount = meeting.segments?.length ?? 0;
+  const lastSeek = useRef<number | null>(null);
+  useEffect(() => {
+    if (!seekRequest || segCount === 0 || lastSeek.current === seekRequest.nonce) return;
+    lastSeek.current = seekRequest.nonce;
+    seekTo(seekRequest.ts);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seekRequest?.nonce, segCount]);
+
   // Linha do tempo → vai para a aba Transcrição e rola até a fala daquele instante
   const seekTo = (ms: number) => {
     setTab("transcript");
@@ -458,6 +533,7 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
 
   const tabs: { id: DetailTab; label: string; icon: React.ReactNode; count?: number }[] = [
     { id: "summary", label: "Resumo", icon: <LayoutList className="w-3.5 h-3.5" /> },
+    { id: "map", label: "Mapa", icon: <MapIcon className="w-3.5 h-3.5" /> },
     { id: "actions", label: "Ações", icon: <ListChecks className="w-3.5 h-3.5" />, count: actions.length || undefined },
     { id: "transcript", label: "Transcrição", icon: <FileText className="w-3.5 h-3.5" /> },
     { id: "qa", label: "Perguntas", icon: <MessageCircle className="w-3.5 h-3.5" /> },
@@ -661,8 +737,12 @@ const MeetingDetailView: React.FC<MeetingDetailViewProps> = ({
 
           {tab === "qa" && (
             <div className="card flex-1 min-h-0 p-4 flex flex-col overflow-hidden">
-              <TranscriptQA meetingId={meeting.id} apiKey={apiKey} model={model} hasTranscript={!!meeting.transcript} />
+              <TranscriptQA meetingId={meeting.id} apiKey={apiKey} model={model} hasTranscript={!!meeting.transcript} onSeek={seekTo} />
             </div>
+          )}
+
+          {tab === "map" && (
+            <MeetingVisualView meeting={meeting} canGenerate={hasTranscript && !isImporting} onGenerated={onReload} className="flex-1 min-h-0" />
           )}
 
           {tab === "email" && (

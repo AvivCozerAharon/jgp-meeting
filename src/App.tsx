@@ -4,6 +4,8 @@ import { MainPage } from "@/pages/MainPage";
 import { HistoryPage } from "@/pages/HistoryPage";
 import { CalendarPage } from "@/pages/CalendarPage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { AskPage } from "@/pages/AskPage";
+import { MemoryPage } from "@/pages/MemoryPage";
 import { SetupWizard } from "@/components/SetupWizard";
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { RecoveryBanner } from "@/components/RecoveryBanner";
@@ -70,11 +72,21 @@ function App() {
   }, []);
 
   // "Abrir no histórico" (tela inicial / Finalizando) → Histórico com a reunião selecionada
-  const [historyFocus, setHistoryFocus] = useState<string | null>(null);
-  const handleOpenMeeting = useCallback((meetingId: string) => {
-    setHistoryFocus(meetingId);
+  const [historyFocus, setHistoryFocus] = useState<{ id: string; ts: number | null; nonce: number } | null>(null);
+  const handleOpenMeeting = useCallback((meetingId: string, timestampMs?: number | null) => {
+    setHistoryFocus({ id: meetingId, ts: timestampMs ?? null, nonce: Date.now() });
     setCurrentPage("history");
   }, []);
+
+  // Memória sugerida depois do resumo: avisa no menu
+  const [memoryBadge, setMemoryBadge] = useState(0);
+  useEffect(() => {
+    const p = listen<number>("memory-suggested", (e) => setMemoryBadge((n) => n + e.payload));
+    return () => { p.then((fn) => fn()).catch(() => {}); };
+  }, []);
+  useEffect(() => {
+    if (currentPage === "memory") setMemoryBadge(0);
+  }, [currentPage]);
 
   // "Gravar agora" na Agenda: volta para Gravar e inicia já vinculado (mesmo caminho do aviso)
   const handleRecordLink = useCallback((link: CalendarLink) => {
@@ -93,6 +105,7 @@ function App() {
         <Navigation
           currentPage={currentPage}
           onNavigate={handleNavigate}
+          memoryBadge={memoryBadge}
           isRecording={isRecording}
           isDraining={drainingState.isDraining}
           drainingProgress={drainingState.progress}
@@ -131,7 +144,11 @@ function App() {
             <CalendarPage isRecording={isRecording} onRecord={handleRecordLink} onOpenMeeting={handleOpenMeeting} />
           )}
 
-          {currentPage === "history" && <HistoryPage focusMeetingId={historyFocus} />}
+          {currentPage === "history" && (
+            <HistoryPage focusMeetingId={historyFocus?.id ?? null} focusTimestamp={historyFocus?.ts ?? null} focusNonce={historyFocus?.nonce} />
+          )}
+          {currentPage === "ask" && <AskPage onOpenMeeting={handleOpenMeeting} />}
+          {currentPage === "memory" && <MemoryPage onOpenMeeting={handleOpenMeeting} />}
           {currentPage === "settings" && <SettingsPage />}
         </main>
       </div>
