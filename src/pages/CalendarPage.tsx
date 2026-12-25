@@ -194,7 +194,7 @@ export const CalendarPage: React.FC<Props> = ({ isRecording, onRecord, onOpenMee
                             {[...m.participants].sort((a, b) => Number(a.internal) - Number(b.internal)).slice(0, 4).map((p) => (
                               <span key={p.email}
                                     className={clsx("w-6 h-6 -ml-1.5 first:ml-0 rounded-full border-2 border-white dark:border-surface-900 flex items-center justify-center text-[9px] font-bold",
-                                                    p.internal ? "bg-surface-200 dark:bg-surface-700 text-surface-700 dark:text-surface-200" : "bg-regia text-white",
+                                                    p.internal ? "bg-surface-200 dark:bg-surface-700 text-surface-700 dark:text-surface-200" : "bg-primary-600 text-white",
                                                     p.response === "declined" && "opacity-40")}>
                                 {initials(p)}
                               </span>
@@ -350,7 +350,7 @@ const Detail: React.FC<DetailProps> = ({ meeting: m, recording, baseUrl, isRecor
             <button className="btn btn-sm btn-ghost" onClick={onLink}><Link2 className="w-3.5 h-3.5" /> Vincular gravação já feita</button>
           </>
         ) : m.status === "registered" ? (
-          <p className="text-xs text-surface-500">Registrada no JGRC sem gravação do JGP Meeting.</p>
+          <p className="text-xs text-surface-500">Registrada no JGRC sem gravação.</p>
         ) : start > now ? (
           <p className="text-xs text-surface-500">O botão de gravar aparece 30 min antes do início, e o aviso abre sozinho na hora.</p>
         ) : (
@@ -412,7 +412,7 @@ const Participants: React.FC<{ list: CalendarParticipant[] }> = ({ list }) => {
           return (
             <div key={p.email} className={clsx("flex items-center gap-2.5", p.response === "declined" && "opacity-50")}>
               <span className={clsx("w-7 h-7 rounded-full flex items-center justify-center text-[10px] font-bold flex-shrink-0",
-                                    ext ? "bg-regia text-white" : "bg-surface-200 dark:bg-surface-700 text-surface-700 dark:text-surface-200")}>
+                                    ext ? "bg-primary-600 text-white" : "bg-surface-200 dark:bg-surface-700 text-surface-700 dark:text-surface-200")}>
                 {initials(p)}
               </span>
               <div className="flex-1 min-w-0">
