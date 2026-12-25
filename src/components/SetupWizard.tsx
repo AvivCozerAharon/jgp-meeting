@@ -26,7 +26,7 @@ import { getSettings, saveSettings } from "@/services/storageService";
 import { listMicrophones } from "@/services/audioCaptureService";
 import { MicCalibrationWizard } from "./MicCalibrationWizard";
 import type { AppSettings, AudioDevice, CalibrationSnapshot } from "@/types";
-import jgpLogo from "../assets/marca-jgp-white.png";
+import { AppMark } from "./AppMark";
 
 // ─── Tipos ───────────────────────────────────────────────────────────────────
 
@@ -101,7 +101,7 @@ const IllustrationOverlay: React.FC = () => (
       border: "1px solid rgba(255,255,255,0.09)",
       boxShadow: "0 4px 24px rgba(0,0,0,0.30)",
     }}>
-      <img src={jgpLogo} alt="JGP" style={{ height: 14, opacity: 0.85 }} />
+      <AppMark size={14} className="rounded" />
       <div style={{ width: 1, height: 14, background: "rgba(255,255,255,0.12)" }} />
       <div style={{
         display: "flex", alignItems: "center", gap: 4,
@@ -221,7 +221,7 @@ const TourStep: React.FC = () => {
     <div className="flex flex-col gap-4">
       <div>
         <h2 className="text-lg font-bold text-surface-900 dark:text-surface-100 mb-1">
-          O que o JGP Meeting faz
+          O que o Meeting faz
         </h2>
         <p className="text-sm text-surface-500 dark:text-surface-400">
           Veja as principais features antes de configurar.
@@ -440,12 +440,10 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ onComplete }) => {
       case 0:
         return (
           <div className="flex flex-col items-center text-center gap-6 py-4">
-            <div className="w-20 h-20 rounded-2xl bg-surface-900 dark:bg-surface-800 flex items-center justify-center shadow-lg">
-              <img src={jgpLogo} alt="JGP" className="h-8 w-auto" />
-            </div>
+            <AppMark size={80} className="rounded-2xl shadow-lg" />
             <div>
               <h2 className="text-2xl font-bold text-surface-900 dark:text-surface-100 mb-2">
-                JGP Meeting
+                Meeting
               </h2>
               <p className="text-sm text-surface-500 dark:text-surface-400 max-w-sm leading-relaxed">
                 Grave suas reuniões, transcreva automaticamente e exporte para o JGRC — tudo sem sair do computador.
@@ -675,7 +673,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ onComplete }) => {
             <div>
               <h2 className="text-2xl font-bold text-surface-900 dark:text-surface-100 mb-2">Tudo pronto!</h2>
               <p className="text-sm text-surface-500 dark:text-surface-400 max-w-xs leading-relaxed">
-                O JGP Meeting está configurado. Clique em "Começar" para iniciar sua primeira gravação.
+                O Meeting está configurado. Clique em "Começar" para iniciar sua primeira gravação.
               </p>
             </div>
             <div className="w-full max-w-xs space-y-2">

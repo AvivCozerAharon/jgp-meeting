@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Mic, MicOff, Pause, Play, Square } from "lucide-react";
-import jgpLogo from "../assets/marca-jgp-white.png";
+import { AppMark } from "./AppMark";
 
 function formatDuration(secs: number): string {
   const m = Math.floor(secs / 60).toString().padStart(2, "0");
@@ -132,18 +132,8 @@ export const ComplianceOverlay = () => {
         cursor: "default",
       } as React.CSSProperties}
     >
-      {/* Logo JGP */}
-      <img
-        src={jgpLogo}
-        alt="JGP"
-        style={{
-          height: 18,
-          width: "auto",
-          opacity: 0.85,
-          flexShrink: 0,
-          pointerEvents: "none",
-        }}
-      />
+      {/* Marca */}
+      <AppMark size={18} className="rounded-md" />
 
       {/* Separador */}
       <div style={{ width: 1, height: 16, background: "rgba(255,255,255,0.10)", flexShrink: 0 }} />

@@ -5,19 +5,18 @@ export default {
   theme: {
     extend: {
       colors: {
-        // JGP primary green
         primary: {
-          50: "#f0fdf0",
-          100: "#dcfcdc",
-          200: "#bbf7bc",
-          300: "#86ef89",
-          400: "#4ade4e",
-          500: "#30ba09",
-          600: "#22a007",
-          700: "#1a7d06",
-          800: "#196209",
-          900: "#17520a",
-          950: "#072d03",
+          50: "#f1f5f5",
+          100: "#dde7e8",
+          200: "#bfd1d3",
+          300: "#96b3b6",
+          400: "#6c8f93",
+          500: "#4c6f73",
+          600: "#3d5a5e",
+          700: "#33494d",
+          800: "#2b3d40",
+          900: "#243336",
+          950: "#141d1f",
         },
         // Neutros do redesign (cinza-azulado escuro, mesma base do protótipo)
         surface: {
@@ -34,7 +33,6 @@ export default {
           900: "#11151d",
           950: "#0b0e14",
         },
-        regia: "#2b4766",
       },
       fontFamily: {
         sans: [
