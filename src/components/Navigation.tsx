@@ -7,7 +7,7 @@ import clsx from "clsx";
 import { Mic, History, Settings, Loader2, Check, AlertCircle, CalendarDays, Sparkles, Brain } from "lucide-react";
 import type { AppPage } from "@/types";
 import { getSettings } from "@/services/storageService";
-import jgpLogo from "../assets/marca-jgp-white.png";
+import { AppMark } from "./AppMark";
 
 interface NavItem {
   id: AppPage;
@@ -63,11 +63,9 @@ export const Navigation: React.FC<NavigationProps> = ({
     <aside className="w-[220px] flex-shrink-0 flex flex-col gap-0.5 px-2.5 py-3.5 bg-white dark:bg-surface-900 border-r border-surface-200 dark:border-surface-800">
       {/* Marca */}
       <div className="flex items-center gap-2.5 px-2 pb-4 pt-1">
-        <div className="w-[30px] h-[30px] rounded-lg bg-black border border-surface-700 flex items-center justify-center">
-          <img src={jgpLogo} alt="JGP" className="h-3 pointer-events-none" />
-        </div>
+        <AppMark size={30} className="rounded-lg" />
         <div className="leading-tight">
-          <div className="text-sm font-bold tracking-tight text-surface-950 dark:text-surface-100">JGP Meeting</div>
+          <div className="text-sm font-bold tracking-tight text-surface-950 dark:text-surface-100">Meeting</div>
           <div className="text-[11px] text-surface-500">Reuniões transcritas</div>
         </div>
       </div>
