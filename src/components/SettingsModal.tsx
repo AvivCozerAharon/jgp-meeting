@@ -784,7 +784,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ className, activeT
       <SettingSection
         icon={<Minimize2 className="w-4 h-4 text-surface-500" />}
         title="Continuar na bandeja ao fechar"
-        description="Fechar a janela (X) deixa o JGP Meeting rodando na bandeja do Windows (setinha ^ perto do relógio), inclusive gravando. Clique no ícone para abrir; o menu do ícone para, entra em fora do registro e marca momento. Para sair de vez: menu do ícone → Sair."
+        description="Fechar a janela (X) deixa o app rodando na bandeja do Windows (setinha ^ perto do relógio), inclusive gravando. Clique no ícone para abrir; o menu do ícone para, entra em fora do registro e marca momento. Para sair de vez: menu do ícone → Sair."
       >
         <label className="flex items-center gap-3 cursor-pointer">
           <div
