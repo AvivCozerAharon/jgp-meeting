@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { Mic, X } from "lucide-react";
-import jgpLogo from "../assets/marca-jgp-white.png";
+import { AppMark } from "./AppMark";
 import type { CalendarMeeting } from "@/types";
 import { toCalendarLink } from "@/services/calendarService";
 
@@ -48,9 +48,9 @@ export const MeetingPrompt = () => {
     <div
       data-tauri-drag-region
       className="h-screen w-screen flex items-center gap-3 px-3 rounded-xl text-white select-none"
-      style={{ background: "rgba(12,15,23,0.96)", border: "1px solid rgba(47,185,9,0.5)" }}
+      style={{ background: "rgba(12,15,23,0.96)", border: "1px solid rgba(76,111,115,0.5)" }}
     >
-      <img src={jgpLogo} alt="JGP" className="h-5 opacity-90 pointer-events-none" />
+      <AppMark size={20} className="rounded-md" />
       <div className="flex-1 min-w-0 pointer-events-none">
         <div className="text-[11px] text-white/60">Reunião começando · {hhmm(meeting.starts_at)}</div>
         <div className="text-sm font-semibold truncate">{meeting.subject || "Reunião"}</div>
@@ -58,7 +58,7 @@ export const MeetingPrompt = () => {
       </div>
       <button
         onClick={record}
-        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#2fb909] hover:bg-[#269507]"
+        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary-500 hover:bg-primary-600"
       >
         <Mic className="w-3.5 h-3.5" /> Gravar
       </button>
